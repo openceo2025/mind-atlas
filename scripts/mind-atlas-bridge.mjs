@@ -1140,6 +1140,12 @@ async function assertCodeModelAvailable(provider, settings, requestedModel) {
     return;
   }
 
+  if (isLoopbackBaseUrl(settings.baseUrl)) {
+    // The server on this PC answers for the model it is asked for; OpenCEO
+    // picked it from that server's own list.
+    if (!requestedModel) throw new BridgeError(409, "Choose the model the local server should run.");
+    return;
+  }
   const providerId = String(settings.baseUrl ?? "").toLowerCase().includes("deepseek") ? "deepseek" : "anthropic";
   const label = providerId === "deepseek" ? "DeepSeek" : "Anthropic";
   const entry = await modelCatalog.get(providerId);
@@ -3205,6 +3211,9 @@ function buildClaudeEnv(settings) {
     if (configured) env[target] = configured;
   }
   applyDeepSeekClaudeDefaults(env, baseUrl, model);
+  // A model server on this PC is not Anthropic either, so it gets both: the
+  // local model for every role, and tool definitions declared up front.
+  applyLocalClaudeDefaults(env, baseUrl, model);
   applyThirdPartyClaudeDefaults(env, baseUrl);
   return env;
 }
@@ -3286,6 +3295,11 @@ async function readClaudeSubscriptionAuthStatus(settings) {
 }
 
 function resolveClaudeAuthForBaseUrl(baseUrl) {
+  // A model server on this PC (LM Studio, llama-server) gets a placeholder,
+  // never the owner's Anthropic or DeepSeek key.
+  if (isLoopbackBaseUrl(baseUrl)) {
+    return { apiKey: "", authToken: "local" };
+  }
   if (baseUrl === claudeDeepSeekBaseUrl) {
     return { apiKey: "", authToken: claudeDeepSeekAuthToken || claudeAuthToken };
   }
@@ -3302,6 +3316,29 @@ function isAnthropicClaudeBaseUrl(baseUrl) {
   } catch {
     return false;
   }
+}
+
+function isLoopbackBaseUrl(baseUrl) {
+  try {
+    const host = new URL(baseUrl).hostname;
+    return host === "127.0.0.1" || host === "localhost" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+// A local server serves the one model it was asked for: Claude Code's
+// background and subagent calls use it too, and a slow local model is given
+// an hour per request instead of the default ten minutes.
+function applyLocalClaudeDefaults(env, baseUrl, model) {
+  if (!isLoopbackBaseUrl(baseUrl) || !model) return;
+  env.ANTHROPIC_DEFAULT_FABLE_MODEL ||= model;
+  env.ANTHROPIC_DEFAULT_OPUS_MODEL ||= model;
+  env.ANTHROPIC_DEFAULT_SONNET_MODEL ||= model;
+  env.ANTHROPIC_DEFAULT_HAIKU_MODEL ||= model;
+  env.CLAUDE_CODE_SUBAGENT_MODEL ||= model;
+  env.API_TIMEOUT_MS ||= "3600000";
+  env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC ||= "1";
 }
 
 function applyDeepSeekClaudeDefaults(env, baseUrl, model) {
