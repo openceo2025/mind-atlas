@@ -919,13 +919,16 @@ async function verifySpaces(workDir) {
   await link.complete(ops[0].id, { ok: true, text: "Status set." });
 
   // A branch moved from the owner's (open) space to a person's space.
-  const moved = await link.moveBranch({ token, nodeId: "n1", to: "ナオのスペース" });
-  check("a branch from the open notebook is written into the target space", moved.moved === true && moved.placed === "done", moved);
-  const inTarget = (await spaces.get(nao.id)).root.children.find((one) => one.title === "移すメモ");
-  check("with what is under it, and fresh ids", inTarget?.children?.[0]?.title === "下の枝" && inTarget.id !== "n1", inTarget);
-  const removal = await link.pending();
+  await link.pending();
+  const moving = link.moveBranch({ token, nodeId: "n1", to: "ナオのスペース" });
+  let removal = [];
+  for (let tries = 0; tries < 100 && removal.length === 0; tries += 1) removal = await link.pending(50);
   check("then taken out of the open notebook, through the browser", removal.some((op) => op.tool === "delete_node" && op.args.nodeId === "n1"), removal);
   for (const op of removal) await link.complete(op.id, { ok: true, text: "Deleted." });
+  const moved = await moving;
+  check("a branch from the open notebook is written into the target space", moved.moved === true && moved.placed === "done" && moved.removed === "done", moved);
+  const inTarget = (await spaces.get(nao.id)).root.children.find((one) => one.title === "移すメモ");
+  check("with what is under it, and fresh ids", inTarget?.children?.[0]?.title === "下の枝" && inTarget.id !== "n1", inTarget);
 
   // Between two spaces neither open.
   const back = await link.moveBranch({ token, nodeId: inTarget.id, from: nao.id, to: "sato" });
@@ -956,6 +959,101 @@ async function verifySpaces(workDir) {
   const during = await offline.enqueue({ token: offToken, tool: "add_child_nodes", args: { parentId: "atlas-root", nodes: [{ title: "古いタブの間のメモ" }] } }, 0);
   check("while that browser catches up, writes go to the space at once, not waiting", during.op?.status === "done", during);
   check("and the newest it loads has them", (await offline.getLatest())?.root?.children?.some((one) => one.title === "古いタブの間のメモ"));
+
+  // A tab closed before it took a write: the write waited for a browser that
+  // is gone, and every later one waited behind it (OpenCEO CO-114, the office
+  // no longer opens that tab by itself).
+  let leftClock = Date.parse("2026-11-09T00:00:00Z");
+  const leftDir = join(workDir, "spaces-left");
+  const left = new AtlasLink({ dir: leftDir, spaces, now: () => leftClock });
+  const leftToken = left.issueToken({ runId: "run-l", provider: "claude", label: "ナオ" });
+  const leftRoot = (await spaces.get("atlas-root")).root;
+  await left.setCopy({ title: leftRoot.title, root: leftRoot, full: leftRoot });
+  const titlesNow = async () => (await spaces.get("atlas-root")).root.children.map((one) => one.title);
+  const addLeft = (title, wait = 0, parentId = "atlas-root") =>
+    left.enqueue({ token: leftToken, tool: "add_child_nodes", args: { parentId, nodes: [{ title }] } }, wait);
+  const leftOne = await addLeft("残ったメモ1");
+  const leftTwo = await addLeft("残ったメモ2");
+  check("in the moments after a tab closes, a write still waits for it", leftOne.op?.status === "pending" && leftTwo.op?.status === "pending", leftOne);
+  const leftBad = await addLeft("行き先がないメモ", 0, "no-such-node");
+  check("so does a write that cannot be applied", leftBad.op?.status === "pending", leftBad);
+
+  leftClock += 60_000;
+  const leftAfter = await addLeft("あとのメモ");
+  check("once the browser is gone, a later write is applied, not queued behind", leftAfter.op?.status === "done", leftAfter);
+  const leftTitles = await titlesNow();
+  check(
+    "what waited went first, oldest first",
+    leftTitles.indexOf("残ったメモ1") >= 0 && leftTitles.indexOf("残ったメモ1") < leftTitles.indexOf("残ったメモ2") && leftTitles.indexOf("残ったメモ2") < leftTitles.indexOf("あとのメモ"),
+    leftTitles,
+  );
+  const leftKept = JSON.parse(await readFile(join(leftDir, "atlas-ops", `${leftOne.op.id}.json`), "utf8"));
+  check("the write that waited is kept as done, with its result", leftKept.status === "done" && leftKept.result?.ok === true && Boolean(leftKept.completedAt), leftKept);
+  const leftFailed = JSON.parse(await readFile(join(leftDir, "atlas-ops", `${leftBad.op.id}.json`), "utf8"));
+  check("one that cannot be applied is kept as failed, and the others still went", leftFailed.status === "failed" && leftFailed.result?.ok === false, leftFailed);
+  check("nothing is left for a browser that comes back", (await left.pending()).length === 0);
+
+  // Back: a browser that has come back takes writes itself again.
+  const leftBack = await addLeft("戻ったタブのメモ");
+  check("with a browser back, a write goes through it again", leftBack.op?.status === "pending", leftBack);
+  await left.status();
+  check("and the status leaves it for that browser", !(await titlesNow()).includes("戻ったタブのメモ"));
+  await left.complete(leftBack.op.id, { ok: true, text: "Applied." });
+
+  // With no later write, the office's look at the status is enough.
+  await left.pending();
+  const leftAlone = await addLeft("誰も書かないあいだのメモ");
+  leftClock += 60_000;
+  const leftStatus = await left.status();
+  check("the status applies what waited, with no later write", (await titlesNow()).includes("誰も書かないあいだのメモ"), leftStatus);
+  check("and the write is done", left.ops.get(leftAlone.op.id)?.status === "done");
+
+  // Reading it back finds it too.
+  await left.pending();
+  await addLeft("読む前のメモ");
+  leftClock += 60_000;
+  const leftRead = await left.readSpace("");
+  check("a read finds what waited", leftRead?.root?.children?.some((one) => one.title === "読む前のメモ"), leftRead?.root?.children?.length);
+
+  // Several looks at once apply it once.
+  await left.pending();
+  await addLeft("一度だけのメモ");
+  leftClock += 60_000;
+  await Promise.all([left.status(), left.status(), left.readSpace(""), addLeft("同時に来たメモ")]);
+  const leftOnce = await titlesNow();
+  check("looks at the same moment apply a waiting write once", leftOnce.filter((one) => one === "一度だけのメモ").length === 1 && leftOnce.includes("同時に来たメモ"), leftOnce);
+
+  // The tool's own wait outlasts the browser: it answers with the write done.
+  await left.pending();
+  const leftWaiting = addLeft("待っているあいだのメモ", 60);
+  globalThis.setTimeout(() => {
+    leftClock += 60_000;
+  }, 15);
+  const leftAnswered = await leftWaiting;
+  check("a tool still waiting when the browser goes is told it is done", leftAnswered.op?.status === "done", leftAnswered);
+
+  // A disk that fails: the write stays waiting and is tried again.
+  await left.pending();
+  const leftRetry = await addLeft("書けなかったメモ");
+  leftClock += 60_000;
+  const realSave = spaces.save;
+  spaces.save = async () => {
+    throw new Error("disk full");
+  };
+  const leftBroken = await left.status();
+  spaces.save = realSave;
+  check("a write that could not be saved does not break the status", Boolean(leftBroken.copy), leftBroken);
+  check("it still waits", left.ops.get(leftRetry.op.id)?.status === "pending", left.ops.get(leftRetry.op.id));
+  await left.status();
+  check("and goes at the next look", left.ops.get(leftRetry.op.id)?.status === "done" && (await titlesNow()).includes("書けなかったメモ"));
+
+  // A company's first notebook: nothing kept yet, so it waits for a browser.
+  const fresh = new AtlasLink({ dir: join(workDir, "spaces-fresh"), spaces: new SpaceStore({ dir: join(workDir, "spaces-fresh-cloud") }), now: () => leftClock });
+  const freshToken = fresh.issueToken({ runId: "run-f", provider: "claude", label: "ナオ" });
+  const freshWrite = await fresh.enqueue({ token: freshToken, tool: "add_child_nodes", args: { parentId: "atlas-root", nodes: [{ title: "初回のメモ" }] } }, 0);
+  check("with no notebook yet, a write waits for a browser", freshWrite.op?.status === "pending", freshWrite);
+  const freshStatus = await fresh.status();
+  check("and still waits after the status, which says no notebook is there", fresh.ops.get(freshWrite.op.id)?.status === "pending" && freshStatus.copy === null && freshStatus.writesWithoutBrowser !== true, freshStatus);
 
   const reviewed = await link.enqueue({ token, tool: "set_node_status", args: { space: "ナオのスペース", nodeId: (await spaces.get(nao.id)).root.children[0].id, status: "needs_review" } }, 0);
   check("a space not open takes every status the tools offer (needs_review)", reviewed.op?.status === "done", reviewed);

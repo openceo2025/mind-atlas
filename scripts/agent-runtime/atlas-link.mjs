@@ -12,10 +12,11 @@
 // - Writes: an Atlas MCP write tool queues an operation here. The open
 //   browser takes pending operations, applies them with its own store, and
 //   reports the result, which is handed back to the waiting tool call. With
-//   no browser open an operation waits, and the agent is told so.
+//   no browser open the operation is applied to the notebook's space here
+//   instead; only a notebook not kept as a space yet waits for a browser.
 //
-// Operations are kept on disk until the browser reports them, so a bridge
-// restart does not lose an agent's write.
+// Operations are kept on disk until they are applied, so a bridge restart does
+// not lose an agent's write.
 //
 // - Latest: with each copy the browser sends the whole notebook and the time
 //   of the copy it started from (`basedOn`). A browser whose notebook came
@@ -76,6 +77,8 @@ export class AtlasLink {
     this.latestLoaded = false;
     /** Set while a browser with an older notebook is open. */
     this.conflict = null;
+    /** Writes left by a browser that went, being applied here. */
+    this.applyingLeft = null;
   }
 
   // ------------------------------------------------------------ the copy
@@ -216,6 +219,7 @@ export class AtlasLink {
    */
   async status() {
     const copy = await this.getCopy();
+    await this.#applyLeft();
     return {
       browserOnline: this.browserOnline,
       // A browser with an older notebook is open (writes wait meanwhile).
@@ -298,13 +302,12 @@ export class AtlasLink {
     const target = await this.spaceFor(cleanArgs.space);
     if (!target) return { error: "unknown_space", status: 404 };
     if (!target.open) return await this.writeSpace(target.space, tool, cleanArgs, run);
-    await this.#loadOps();
+    await this.#applyLeft();
     const pending = [...this.ops.values()].filter((op) => op.status === "pending");
     // No browser has the open notebook now (closed, or a tab the browser put
     // to sleep): its space is written here, like any other, and the browser
     // takes the newer notebook when it is back (OpenCEO 10/21). Not while
-    // writes wait for a browser, which would then apply them out of order,
-    // nor while an older notebook is open somewhere.
+    // writes wait for a browser, which would then apply them out of order.
     // Likewise while the browser there has an older notebook: it loads the
     // newest, with this write in it (OpenCEO 10/25).
     if ((!this.browserOnline || this.conflict) && pending.length === 0 && this.spaces && this.openRootId) {
@@ -328,7 +331,59 @@ export class AtlasLink {
     // A browser waiting for writes takes this one at once.
     for (const wake of [...this.pendingWaiters]) wake();
     const settled = await this.#wait(op.id, waitMs);
-    return { op: settled ?? op, browserOnline: this.browserOnline };
+    // The browser went while this waited: nobody is left to take it.
+    if (waitMs > 0 && settled?.status === "pending") await this.#applyLeft();
+    return { op: this.ops.get(op.id) ?? settled ?? op, browserOnline: this.browserOnline };
+  }
+
+  /**
+   * Writes a browser was to take and did not: it closed in the moments after
+   * they were queued, or it was gone when the bridge came back. Nobody else
+   * would take them, and every later write would wait behind them, so with no
+   * browser they are applied to the notebook's space here, oldest first. A
+   * browser that comes back takes the newer notebook, as after any write here.
+   * Nothing throws: what could not be applied waits for the next look.
+   */
+  async #applyLeft() {
+    if (!this.applyingLeft) {
+      this.applyingLeft = this.#applyLeftNow()
+        .catch(() => undefined)
+        .finally(() => {
+          this.applyingLeft = null;
+        });
+    }
+    await this.applyingLeft;
+  }
+
+  async #applyLeftNow() {
+    await this.#loadOps();
+    if (!this.spaces) return;
+    await this.getCopy();
+    const left = [...this.ops.values()]
+      .filter((op) => op.status === "pending")
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    for (const op of left) {
+      if (this.browserOnline && !this.conflict) return;
+      if (op.status !== "pending") continue;
+      const target = await this.spaceFor(op.args?.space);
+      const space = !target ? null : target.open ? await this.spaces.get(this.openRootId) : target.space;
+      // A notebook not kept as a space yet: only a browser has it.
+      if (target && !space) return;
+      if (!target) {
+        await this.#settle(op, { ok: false, text: `No space ${String(op.args?.space ?? "")}.` });
+        continue;
+      }
+      // Marked first: a browser asking now is not handed it as well.
+      op.status = "applying";
+      try {
+        const applied = await this.writeSpace(space, op.tool, op.args, op);
+        op.status = "pending";
+        await this.#settle(op, applied.op.result);
+      } catch (error) {
+        op.status = "pending";
+        throw error;
+      }
+    }
   }
 
   /**
@@ -399,6 +454,7 @@ export class AtlasLink {
 
   /** A space's tree as agents read it, or the open notebook's copy. */
   async readSpace(name) {
+    await this.#applyLeft();
     const target = await this.spaceFor(name);
     if (!target) return null;
     if (target.open) return await this.getCopy();
@@ -482,6 +538,11 @@ export class AtlasLink {
     const op = this.ops.get(String(id ?? ""));
     if (!op) return null;
     if (op.status !== "pending") return op;
+    return await this.#settle(op, result);
+  }
+
+  /** One write is over, by whoever applied it: kept, and its tool told. */
+  async #settle(op, result) {
     op.status = result?.ok ? "done" : "failed";
     op.result = {
       ok: Boolean(result?.ok),
