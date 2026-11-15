@@ -12,6 +12,7 @@
 // - request bodies are size limited;
 // - workspaces are checked against an allow-list before a run starts.
 
+import { MAX_INSTRUCTIONS_CHARS } from "./claude-adapter.mjs";
 import { boundText, isTerminalStatus } from "./types.mjs";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -326,7 +327,11 @@ function normalizeRunRequest(body, { trusted = false } = {}) {
     // More instructions for this run: Codex's developer instructions, Claude's
     // appended system prompt. How a caller gives an agent its role without
     // writing files into the workspace it works in.
-    instructions: boundText(String(body?.instructions ?? ""), 60_000),
+    instructions: boundText(String(body?.instructions ?? ""), MAX_INSTRUCTIONS_CHARS),
+    // How long they were when cut, so the run's journal says so (0: not cut).
+    instructionsCut: String(body?.instructions ?? "").length > MAX_INSTRUCTIONS_CHARS
+      ? String(body?.instructions ?? "").length
+      : 0,
     // Who is working, as the caller names them (an OpenCEO employee's name).
     // Agents' Mind Atlas cards carry it.
     agentLabel: boundText(String(body?.agentLabel ?? ""), 80),

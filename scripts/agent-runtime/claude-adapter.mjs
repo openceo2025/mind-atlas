@@ -16,6 +16,9 @@
 //   synthesized locally.
 
 import { spawn } from "node:child_process";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { isClaudeOAuthAuthenticationError } from "./claude-auth-recovery.mjs";
 import { appendClaudeDefaultWebToolArgs, CLAUDE_ATLAS_TOOLS } from "./claude-cli-policy.mjs";
@@ -253,7 +256,20 @@ export class ClaudeAdapter {
     if (settings.authMode === "subscription" && settings.model) args.push("--model", settings.model);
     if (settings.reasoningEffort && settings.reasoningEffort !== "default") args.push("--effort", settings.reasoningEffort);
     if (settings.permissionMode && settings.permissionMode !== "default") args.push("--permission-mode", settings.permissionMode);
-    if (request.instructions) args.push("--append-system-prompt", boundText(String(request.instructions), 60_000));
+    // The instructions go in a file, never on the command line: Windows
+    // refuses a command line over 32,767 characters (spawn ENAMETOOLONG), and
+    // an employee's brief grows past that. The file is removed when the run
+    // ends.
+    let instructionsFile = "";
+    if (request.instructions) {
+      instructionsFile = writeInstructionsFile(
+        this.options.instructionsDir ?? join(tmpdir(), "mind-atlas-claude-instructions"),
+        sink.runId,
+        // The bridge has bounded them already, with a note of the cut.
+        boundText(String(request.instructions), MAX_INSTRUCTIONS_CHARS + 200),
+      );
+      args.push("--append-system-prompt-file", instructionsFile);
+    }
     let sessionAction = mode;
     if ((mode === "resume" || mode === "fork") && request.session?.sessionId) {
       args.push("--resume", request.session.sessionId);
@@ -276,6 +292,7 @@ export class ClaudeAdapter {
       prompt: String(request.prompt ?? ""),
       authMode: settings.authMode === "subscription" ? "subscription" : "api",
       reauthenticate: this.options.reauthenticate,
+      instructionsFile,
     });
     this.runs.set(sink.runId, runProcess);
     runProcess.start();
@@ -325,8 +342,9 @@ export class ClaudeAdapter {
 }
 
 class ClaudeRunProcess {
-  constructor({ adapter, sink, sessionAction, requestedSessionId, workspace, env, spec, prompt, authMode, reauthenticate }) {
+  constructor({ adapter, sink, sessionAction, requestedSessionId, workspace, env, spec, prompt, authMode, reauthenticate, instructionsFile = "" }) {
     this.adapter = adapter;
+    this.instructionsFile = instructionsFile;
     this.sink = sink;
     this.sessionAction = sessionAction;
     this.requestedSessionId = requestedSessionId;
@@ -360,12 +378,28 @@ class ClaudeRunProcess {
 
   start() {
     const processAttempt = ++this.processAttempt;
-    const child = spawn(this.spec.command, this.spec.args, {
-      cwd: this.workspace,
-      env: this.env,
-      windowsHide: true,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    let child;
+    try {
+      // Node throws some spawn failures at once (ENAMETOOLONG on Windows)
+      // instead of emitting `error`. The run still ends, and says why.
+      child = spawn(this.spec.command, this.spec.args, {
+        cwd: this.workspace,
+        env: this.env,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    } catch (error) {
+      if (processAttempt === 1) {
+        // The first start: the runtime manager records start_failed and ends
+        // the run, as for any adapter that cannot start.
+        this.finished = true;
+        removeInstructionsFile(this.instructionsFile);
+        this.adapter.release(this.sink.runId);
+        throw error;
+      }
+      this.#finish("failed", String(error?.message ?? error));
+      return;
+    }
     this.child = child;
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
@@ -844,6 +878,7 @@ class ClaudeRunProcess {
     if (this.finished) return;
     this.finished = true;
     try { this.child?.stdin.end(); } catch {}
+    removeInstructionsFile(this.instructionsFile);
     this.adapter.release(this.sink.runId);
     void this.sink.terminal({
       status,
@@ -853,6 +888,23 @@ class ClaudeRunProcess {
       changedFiles: [...this.changedFiles],
     });
   }
+}
+
+/** How much of a run's instructions Claude is given, as the bridge bounds them. */
+export const MAX_INSTRUCTIONS_CHARS = 60_000;
+
+/** The run's instructions, in a file of their own that Claude reads at start. */
+export function writeInstructionsFile(dir, runId, text) {
+  mkdirSync(dir, { recursive: true });
+  const safe = String(runId || "run").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80);
+  const path = join(dir, `${safe}.md`);
+  writeFileSync(path, text, "utf8");
+  return path;
+}
+
+function removeInstructionsFile(path) {
+  if (!path) return;
+  try { rmSync(path, { force: true }); } catch {}
 }
 
 function approvalCategoryForTool(toolName) {

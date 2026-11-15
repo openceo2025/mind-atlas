@@ -83,6 +83,7 @@ async function main() {
     await verifyClaudePlanLimitNormalization();
     await verifyClaudeAuthRecovery(workDir);
     await verifyClaudeApprovalRoundTrip(workDir);
+    await verifyClaudeLongInstructions(workDir);
     await verifyJournal(workDir);
     await verifyIdempotencyAndBounds(workDir);
     await verifyClaudePlanUsage();
@@ -264,6 +265,121 @@ process.stdin.on("data", () => {
     events.map((event) => event.code).filter(Boolean),
   );
   manager.close();
+}
+
+/**
+ * An employee's brief passed 32,767 characters, Windows' limit for a command
+ * line, and the run failed to start with spawn ENAMETOOLONG (2026-11-15).
+ * The instructions now go in a file Claude reads; the command line stays short.
+ */
+async function verifyClaudeLongInstructions(baseRoot) {
+  section("Claude instructions longer than a Windows command line");
+  const fakeClaudePath = join(baseRoot, "fake-claude-instructions.mjs");
+  await writeFile(fakeClaudePath, `
+import { existsSync, readFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const at = args.indexOf("--append-system-prompt-file");
+const file = at >= 0 ? args[at + 1] : "";
+const text = file && existsSync(file) ? readFileSync(file, "utf8") : "";
+const answer = JSON.stringify({
+  inline: args.includes("--append-system-prompt"),
+  file,
+  length: text.length,
+  tail: text.slice(-12),
+  argChars: args.join(" ").length,
+});
+process.stdin.resume();
+process.stdin.once("data", () => {
+  console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "session-long", model: "claude-test", tools: [], mcp_servers: [], skills: [], agents: [] }));
+  console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "session-long", result: answer, usage: { input_tokens: 1, output_tokens: 1 }, modelUsage: { "claude-test": { contextWindow: 1000 } } }));
+  setTimeout(() => process.exit(0), 0);
+});
+`, "utf8");
+  const store = new AgentRunStore({ baseDir: join(baseRoot, "claude-long-instructions-runtime") });
+  const manager = new AgentRuntimeManager({
+    store,
+    claudeRoutePreference: "stream-json",
+    claude: {
+      enabled: true,
+      workspace: baseRoot,
+      buildCommand: (args) => ({ command: process.execPath, args: [fakeClaudePath, ...args] }),
+      buildEnv: () => process.env,
+    },
+  });
+  await manager.init();
+  // Japanese, as a brief is: 45,000 characters, past 32,767 either way.
+  const instructions = `${"仕事の状態と記憶。".repeat(5000)}END-OF-BRIEF`;
+  const started = await manager.startRun({
+    provider: "claude",
+    workspace: baseRoot,
+    prompt: "start with a long brief",
+    instructions,
+    sessionMode: "new",
+    claudeSettings: { authMode: "subscription", permissionMode: "plan" },
+  });
+  await waitFor(async () => {
+    const status = (await store.readManifest(started.manifest.runId))?.status;
+    return status === "completed" || status === "failed";
+  }, 5000);
+  const final = await manager.describeRun(started.manifest.runId);
+  let seen = {};
+  try { seen = JSON.parse(final.final?.text ?? "{}"); } catch {}
+  check("a run with a 45,000-character brief starts and completes", final.manifest?.status === "completed" || final.final?.status === "completed", final.final);
+  check("the brief is not on the command line", seen.inline === false && seen.argChars < 4000, seen);
+  check("Claude reads the whole brief from a file", seen.length === instructions.length && seen.tail === "END-OF-BRIEF", seen);
+  check("the instructions file is removed when the run ends", Boolean(seen.file) && !existsSync(seen.file), seen.file);
+
+  const cut = await manager.startRun({
+    provider: "claude",
+    workspace: baseRoot,
+    prompt: "start with a cut brief",
+    instructions: boundText(instructions, 1000),
+    instructionsCut: instructions.length,
+    sessionMode: "new",
+    claudeSettings: { authMode: "subscription", permissionMode: "plan" },
+  });
+  await waitFor(async () => (await store.readManifest(cut.manifest.runId))?.status === "completed", 5000);
+  const cutEvents = await store.readEvents(cut.manifest.runId, 0);
+  check(
+    "a brief the bridge cut is said so in the run's journal",
+    cutEvents.some((event) => event.code === "instructions_truncated" && String(event.message).includes(String(instructions.length))),
+    cutEvents.map((event) => event.code).filter(Boolean),
+  );
+
+  // A start that fails at once (as ENAMETOOLONG does) still ends the run.
+  const brokenManager = new AgentRuntimeManager({
+    store,
+    claudeRoutePreference: "stream-json",
+    claude: {
+      enabled: true,
+      workspace: baseRoot,
+      // Node refuses this argument before any process exists, on every OS.
+      // Only the run itself: the version probe still answers.
+      buildCommand: (args) => ({
+        command: process.execPath,
+        args: args.includes("--input-format") ? [fakeClaudePath, "bad\u0000argument", ...args] : [fakeClaudePath, ...args],
+      }),
+      buildEnv: () => process.env,
+    },
+  });
+  await brokenManager.init();
+  const broken = await brokenManager.startRun({
+    provider: "claude",
+    workspace: baseRoot,
+    prompt: "cannot start",
+    instructions: "short",
+    sessionMode: "new",
+    claudeSettings: { authMode: "subscription", permissionMode: "plan" },
+  });
+  await waitFor(async () => (await store.readManifest(broken.manifest.runId))?.status === "failed", 5000);
+  const brokenEvents = await store.readEvents(broken.manifest.runId, 0);
+  check(
+    "a process that cannot start ends the run as failed, with why",
+    brokenEvents.some((event) => event.code === "start_failed"),
+    brokenEvents.map((event) => `${event.kind}:${event.code ?? event.status ?? ""}`),
+  );
+  manager.close();
+  brokenManager.close();
 }
 
 async function verifyClaudeApprovalRoundTrip(baseRoot) {

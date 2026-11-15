@@ -266,6 +266,14 @@ export class AgentRuntimeManager {
     if (fallbackReason) {
       await handle.append({ kind: "warning", code: "route_fallback", message: `Using ${route}: ${fallbackReason}` });
     }
+    // The bridge cut instructions longer than it takes: the journal says so.
+    if (Number(request.instructionsCut) > 0) {
+      await handle.append({
+        kind: "warning",
+        code: "instructions_truncated",
+        message: `The run's instructions were ${Number(request.instructionsCut)} characters and were cut to the first ${String(request.instructions ?? "").split("\n...[truncated")[0].length}.`,
+      });
+    }
 
     const sink = new RunEventSink(this, handle);
     this.sinks.set(handle.runId, sink);
