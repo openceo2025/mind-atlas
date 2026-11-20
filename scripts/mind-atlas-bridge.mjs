@@ -3205,7 +3205,17 @@ function buildClaudeEnv(settings) {
     if (configured) env[target] = configured;
   }
   applyDeepSeekClaudeDefaults(env, baseUrl, model);
+  applyThirdPartyClaudeDefaults(env, baseUrl);
   return env;
+}
+
+// Claude Code's tool search writes `tool_definition` blocks into the session,
+// which endpoints other than Anthropic's do not know. DeepSeek's Anthropic API
+// refused every continued session with 422 from 2026-11-18 (Claude Code
+// 2.1.318), so a run through any other endpoint declares its tools up front.
+function applyThirdPartyClaudeDefaults(env, baseUrl) {
+  if (!baseUrl || isAnthropicClaudeBaseUrl(baseUrl)) return;
+  env.ENABLE_TOOL_SEARCH = "false";
 }
 
 function clearClaudeProviderEnv(env) {
