@@ -544,6 +544,20 @@ Verified live against the installed Codex app-server: `resume` returned the same
 thread id and recalled a token from the origin turn; `fork` returned a new
 thread id and still recalled it.
 
+### Threads kept out of the Codex app
+
+The Codex desktop app lists every interactive thread in `~/.codex`, including
+the ones this bridge starts over app-server, and marks a thread unread when a
+turn finishes while nobody is looking at it. A trusted caller (no Origin, such
+as OpenCEO) whose runs are not the PC owner's own conversations sends
+`archiveCodexThread: true`. The adapter then calls `thread/archive` after each
+run's end is recorded, and `thread/unarchive` before `thread/resume` or
+`thread/fork`, because the app-server refuses an archived thread ("session ... is
+archived"). Unarchiving keeps the same rollout file, so the history is whole. A
+fork re-archives its source. A failed archive is only a diagnostic. Checked on
+codex-cli 0.162.0-alpha.17.2 (2026-11-26); `ephemeral` threads were not used
+because they keep no rollout to resume.
+
 ### What is sent
 
 - **New session**: stable prefix (ancestors, outline, pinned nodes), then the

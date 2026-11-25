@@ -42,7 +42,7 @@ import {
   isClaudeOAuthAuthenticationError,
 } from "./agent-runtime/claude-auth-recovery.mjs";
 import { claudeApprovalChanges, formatClaudePlanLimitError, isRejectedClaudePlanAllowance } from "./agent-runtime/claude-adapter.mjs";
-import { approvalChanges, codexMcpConfig, codexReasoningSummary } from "./agent-runtime/codex-adapter.mjs";
+import { approvalChanges, CodexAdapter, codexMcpConfig, codexReasoningSummary } from "./agent-runtime/codex-adapter.mjs";
 import { acceptedReturnUrl, readOpenCeoReturn, returnUrlFromSearch } from "../src/openceoReturn.ts";
 import { AgentRunStore } from "./agent-runtime/run-journal.mjs";
 import { AgentRuntimeManager } from "./agent-runtime/runtime-manager.mjs";
@@ -96,6 +96,7 @@ async function main() {
     await verifyAtlasLink(workDir);
     await verifyClaudeLoginRelay();
     await verifyExtraMcpServers();
+    await verifyCodexThreadArchive();
     await verifyContextAccounting();
     await verifyMarkdownSafety();
     await verifyEvidence(workDir);
@@ -1519,6 +1520,107 @@ async function verifyExtraMcpServers() {
   check("a Codex file change shows each path and its diff", codex[0]?.path === "src/a.ts" && codex[0]?.kind === "update" && /\+b/.test(codex[0]?.diff), codex);
   const long = approvalChanges([{ path: "big.txt", diff: "x".repeat(20_000) }]);
   check("a long diff is cut and says so", long[0]?.diff.length < 12_100 && /省略/.test(long[0]?.diff), long[0]?.diff.length);
+}
+
+/** A fake app-server connection: answers each request and records the calls. */
+function fakeCodexConnection({ archived = new Set() } = {}) {
+  const calls = [];
+  const listeners = new Map();
+  return {
+    calls,
+    archived,
+    closed: false,
+    ready: async () => ({}),
+    registerThread(threadId, handlers) {
+      listeners.set(threadId, handlers);
+      return () => listeners.delete(threadId);
+    },
+    notify(threadId, method, params) {
+      listeners.get(threadId)?.onNotification(method, params);
+    },
+    async request(method, params) {
+      calls.push(method);
+      if (method === "thread/unarchive") {
+        if (!archived.delete(params.threadId)) throw new Error(`no archived rollout found for thread id ${params.threadId}`);
+        return { thread: { id: params.threadId } };
+      }
+      if (method === "thread/archive") {
+        archived.add(params.threadId);
+        return {};
+      }
+      if (method === "thread/resume") {
+        if (archived.has(params.threadId)) throw new Error(`session ${params.threadId} is archived.`);
+        return { thread: { id: params.threadId } };
+      }
+      if (method === "thread/start") return { thread: { id: "thread-new" } };
+      if (method === "turn/start") return { turn: { id: "turn-1" } };
+      return {};
+    },
+  };
+}
+
+function fakeCodexSink(runId) {
+  const terminals = [];
+  const diagnostics = [];
+  return {
+    runId,
+    terminals,
+    diagnostics,
+    session: async () => {},
+    event: async () => {},
+    terminal: async (value) => { terminals.push(value); },
+    diagnostic: (text) => { diagnostics.push(text); },
+  };
+}
+
+async function verifyCodexThreadArchive() {
+  section("Codex threads a trusted caller keeps out of the Codex app");
+  const routes = await readFile(new URL("./agent-runtime/bridge-routes.mjs", import.meta.url), "utf8");
+  check(
+    "only a caller without an Origin may ask for its threads to be archived",
+    /archiveCodexThread: trusted && body\?\.archiveCodexThread === true/.test(routes),
+  );
+
+  const adapter = new CodexAdapter({ resolveCommand: () => ({ command: "codex", args: [] }), workspace: ".", clientInfo: { name: "t", title: "t", version: "0" } });
+  const fresh = fakeCodexConnection();
+  adapter.connection = fresh;
+  const sink = fakeCodexSink("run-a");
+  await adapter.startRun("new", { workspace: ".", prompt: "hi", archiveCodexThread: true }, sink);
+  check("a running thread is not archived yet", !fresh.archived.has("thread-new"), fresh.calls);
+  fresh.notify("thread-new", "turn/completed", { turn: { id: "turn-1", status: "completed" } });
+  await waitFor(() => fresh.archived.has("thread-new"), 1000);
+  check("the thread is archived once its run ends", fresh.archived.has("thread-new") && sink.terminals.length === 1, fresh.calls);
+  check(
+    "the run's end is recorded before the thread is archived",
+    fresh.calls.indexOf("thread/archive") > fresh.calls.indexOf("turn/start"),
+    fresh.calls,
+  );
+
+  const resumed = fakeCodexConnection({ archived: new Set(["thread-old"]) });
+  adapter.connection = resumed;
+  const resumeSink = fakeCodexSink("run-b");
+  await adapter.startRun("resume", { workspace: ".", prompt: "again", archiveCodexThread: true, session: { threadId: "thread-old" } }, resumeSink);
+  check(
+    "an archived thread is unarchived and then resumed, not started anew",
+    resumed.calls.slice(0, 2).join(",") === "thread/unarchive,thread/resume" && !resumed.calls.includes("thread/start"),
+    resumed.calls,
+  );
+  resumed.notify("thread-old", "turn/completed", { turn: { id: "turn-1", status: "failed" } });
+  await waitFor(() => resumed.archived.has("thread-old"), 1000);
+  check("a run that failed is archived too", resumed.archived.has("thread-old"), resumed.calls);
+
+  const plain = fakeCodexConnection();
+  adapter.connection = plain;
+  const plainSink = fakeCodexSink("run-c");
+  await adapter.startRun("resume", { workspace: ".", prompt: "mine", session: { threadId: "thread-mine" } }, plainSink);
+  plain.notify("thread-mine", "turn/completed", { turn: { id: "turn-1", status: "completed" } });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  check(
+    "a run that did not ask stays in the Codex app, and an unarchived thread still resumes",
+    !plain.calls.includes("thread/archive") && plain.calls.includes("thread/resume") && !plain.calls.includes("thread/start"),
+    plain.calls,
+  );
+  adapter.connection = null;
 }
 
 async function verifyContextAccounting() {

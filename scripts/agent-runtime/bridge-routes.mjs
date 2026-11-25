@@ -358,6 +358,10 @@ function normalizeRunRequest(body, { trusted = false } = {}) {
       : [],
     git: body?.git && typeof body.git === "object" ? body.git : null,
     extraMcpServers: trusted ? normalizeExtraMcpServers(body?.extraMcpServers) : [],
+    // A trusted caller (OpenCEO) whose Codex runs are not the PC owner's own
+    // conversations: the thread is archived when each run ends, so the Codex
+    // app neither lists it nor counts it unread, and unarchived to resume.
+    archiveCodexThread: trusted && body?.archiveCodexThread === true,
     // Sanitized run-scoped notebook snapshot for the read-only Atlas tools.
     atlasSnapshot: body?.atlasSnapshot && typeof body.atlasSnapshot === "object" ? body.atlasSnapshot : null,
   };

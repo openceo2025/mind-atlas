@@ -166,6 +166,14 @@ export class CodexAdapter {
     let thread = null;
     let sessionAction = mode;
     let fellBack = false;
+    // A thread the caller keeps out of the Codex app was archived when its
+    // last run ended, and the app-server refuses to resume or fork an
+    // archived thread ("session ... is archived"). Unarchiving keeps the same
+    // rollout file, so the history is whole (checked on codex-cli
+    // 0.162.0-alpha.17.2, 2026-11-26).
+    if ((mode === "resume" || mode === "fork") && request.session?.threadId) {
+      await unarchiveThread(connection, request.session.threadId);
+    }
     if (mode === "resume" && request.session?.threadId) {
       try {
         thread = await connection.request("thread/resume", { threadId: request.session.threadId, ...threadParams });
@@ -189,10 +197,16 @@ export class CodexAdapter {
     const threadId = String(thread?.thread?.id ?? "");
     if (!threadId) throw new Error("Codex app-server did not return a thread id");
 
+    // A fork leaves its source thread where it was: archived again.
+    if (request.archiveCodexThread && mode === "fork" && request.session?.threadId && request.session.threadId !== threadId) {
+      await archiveThread(connection, request.session.threadId, sink);
+    }
+
     const session = new CodexRunSession({
       adapter: this,
       connection,
       sink,
+      archiveWhenDone: request.archiveCodexThread === true,
       threadId,
       sessionId: String(thread?.thread?.sessionId ?? threadId),
       threadPath: String(thread?.thread?.path ?? ""),
@@ -312,6 +326,32 @@ export class CodexAdapter {
   }
 }
 
+/**
+ * Puts the thread back among the active ones. An error means it was not
+ * archived (the app-server answers "no archived rollout found"), which is the
+ * usual case and not a failure.
+ */
+async function unarchiveThread(connection, threadId) {
+  try {
+    await connection.request("thread/unarchive", { threadId });
+  } catch {
+    // Not archived: nothing to undo.
+  }
+}
+
+/**
+ * Archives a finished thread so the Codex app does not list it, or mark it
+ * unread, for the person who uses that app on this PC. A run another program
+ * started (OpenCEO's employees) is not a conversation of theirs.
+ */
+async function archiveThread(connection, threadId, sink) {
+  try {
+    await connection.request("thread/archive", { threadId });
+  } catch (error) {
+    sink.diagnostic(`thread/archive failed: ${String(error?.message ?? error).slice(0, 300)}`);
+  }
+}
+
 const CODEX_REASONING_SUMMARIES = new Set(["auto", "concise", "detailed", "none"]);
 
 /**
@@ -342,10 +382,11 @@ function buildCodexInput(request) {
 }
 
 class CodexRunSession {
-  constructor({ adapter, connection, sink, threadId, sessionId, threadPath, model, effort }) {
+  constructor({ adapter, connection, sink, archiveWhenDone = false, threadId, sessionId, threadPath, model, effort }) {
     this.adapter = adapter;
     this.connection = connection;
     this.sink = sink;
+    this.archiveWhenDone = archiveWhenDone;
     this.threadId = threadId;
     this.sessionId = sessionId;
     this.threadPath = threadPath;
@@ -575,6 +616,8 @@ class CodexRunSession {
       durationMs: turn.durationMs ?? null,
       turnId: String(turn.id ?? ""),
     });
+    // After the run's end is recorded, so a failed archive never holds it up.
+    if (this.archiveWhenDone) await archiveThread(this.connection, this.threadId, this.sink);
   }
 
   #onServerRequest(method, params, serverRequestId) {
