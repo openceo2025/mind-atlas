@@ -352,6 +352,28 @@ async function archiveThread(connection, threadId, sink) {
   }
 }
 
+/**
+ * Marks a finished thread read, so the Codex app does not count it in its
+ * unread number. Archiving alone hid the thread from the list, but the turn
+ * the app-server marked unread kept counting (2026-12-03). The app-server
+ * says it marked the thread unread, with the revision a read needs, in
+ * thread/readState/changed just before turn/completed (codex-cli
+ * 0.171.0-alpha.13.2, checked 2026-12-03); without that, there is nothing to
+ * mark. A failure is only a diagnostic.
+ */
+async function markThreadRead(connection, threadId, readState, sink) {
+  if (!readState?.firstUnread || typeof readState.revision !== "string" || !readState.revision) return;
+  try {
+    await connection.request("thread/readState/update", {
+      threadId,
+      operation: { type: "read" },
+      expectedRevision: readState.revision,
+    });
+  } catch (error) {
+    sink.diagnostic(`thread/readState/update failed: ${String(error?.message ?? error).slice(0, 300)}`);
+  }
+}
+
 const CODEX_REASONING_SUMMARIES = new Set(["auto", "concise", "detailed", "none"]);
 
 /**
@@ -404,6 +426,8 @@ class CodexRunSession {
     this.pendingChanges = new Map();
     /** @type {Map<string, { serverRequestId: number }>} */
     this.openQuestions = new Map();
+    /** The thread's read state, as the app-server last said it. */
+    this.readState = null;
   }
 
   attach() {
@@ -424,6 +448,10 @@ class CodexRunSession {
 
   async #onNotification(method, params) {
     switch (method) {
+      case "thread/readState/changed":
+        // Kept so a run archived when it ends is marked read first.
+        this.readState = params?.readState ?? null;
+        return;
       case "turn/started":
         this.currentTurnId = String(params?.turn?.id ?? params?.turnId ?? this.currentTurnId);
         return;
@@ -617,7 +645,11 @@ class CodexRunSession {
       turnId: String(turn.id ?? ""),
     });
     // After the run's end is recorded, so a failed archive never holds it up.
-    if (this.archiveWhenDone) await archiveThread(this.connection, this.threadId, this.sink);
+    // Read first: an archived thread still counted as unread in the app.
+    if (this.archiveWhenDone) {
+      await markThreadRead(this.connection, this.threadId, this.readState, this.sink);
+      await archiveThread(this.connection, this.threadId, this.sink);
+    }
   }
 
   #onServerRequest(method, params, serverRequestId) {

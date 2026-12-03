@@ -1529,6 +1529,8 @@ function fakeCodexConnection({ archived = new Set() } = {}) {
   return {
     calls,
     archived,
+    /** thread/readState/update requests, as sent. */
+    reads: [],
     closed: false,
     ready: async () => ({}),
     registerThread(threadId, handlers) {
@@ -1547,6 +1549,10 @@ function fakeCodexConnection({ archived = new Set() } = {}) {
       if (method === "thread/archive") {
         archived.add(params.threadId);
         return {};
+      }
+      if (method === "thread/readState/update") {
+        this.reads.push(params);
+        return { readState: { firstUnread: null, revision: "rev-read" } };
       }
       if (method === "thread/resume") {
         if (archived.has(params.threadId)) throw new Error(`session ${params.threadId} is archived.`);
@@ -1587,12 +1593,25 @@ async function verifyCodexThreadArchive() {
   const sink = fakeCodexSink("run-a");
   await adapter.startRun("new", { workspace: ".", prompt: "hi", archiveCodexThread: true }, sink);
   check("a running thread is not archived yet", !fresh.archived.has("thread-new"), fresh.calls);
+  // As codex-cli 0.171.0-alpha.13.2 does: unread, then the turn's end.
+  fresh.notify("thread-new", "thread/readState/changed", {
+    threadId: "thread-new",
+    readState: { firstUnread: { type: "turn", turnId: "turn-1" }, revision: "rev-1" },
+  });
   fresh.notify("thread-new", "turn/completed", { turn: { id: "turn-1", status: "completed" } });
   await waitFor(() => fresh.archived.has("thread-new"), 1000);
   check("the thread is archived once its run ends", fresh.archived.has("thread-new") && sink.terminals.length === 1, fresh.calls);
   check(
     "the run's end is recorded before the thread is archived",
     fresh.calls.indexOf("thread/archive") > fresh.calls.indexOf("turn/start"),
+    fresh.calls,
+  );
+  check(
+    "the thread is marked read at the revision the app-server gave, before it is archived",
+    fresh.reads.length === 1 &&
+      fresh.reads[0].expectedRevision === "rev-1" &&
+      fresh.reads[0].operation?.type === "read" &&
+      fresh.calls.indexOf("thread/readState/update") < fresh.calls.indexOf("thread/archive"),
     fresh.calls,
   );
 
@@ -1605,19 +1624,31 @@ async function verifyCodexThreadArchive() {
     resumed.calls.slice(0, 2).join(",") === "thread/unarchive,thread/resume" && !resumed.calls.includes("thread/start"),
     resumed.calls,
   );
+  resumed.notify("thread-old", "thread/readState/changed", {
+    threadId: "thread-old",
+    readState: { firstUnread: null, revision: "rev-9" },
+  });
   resumed.notify("thread-old", "turn/completed", { turn: { id: "turn-1", status: "failed" } });
   await waitFor(() => resumed.archived.has("thread-old"), 1000);
   check("a run that failed is archived too", resumed.archived.has("thread-old"), resumed.calls);
+  check("a thread already read is not marked again", resumed.reads.length === 0, resumed.calls);
 
   const plain = fakeCodexConnection();
   adapter.connection = plain;
   const plainSink = fakeCodexSink("run-c");
   await adapter.startRun("resume", { workspace: ".", prompt: "mine", session: { threadId: "thread-mine" } }, plainSink);
+  plain.notify("thread-mine", "thread/readState/changed", {
+    threadId: "thread-mine",
+    readState: { firstUnread: { type: "turn", turnId: "turn-1" }, revision: "rev-2" },
+  });
   plain.notify("thread-mine", "turn/completed", { turn: { id: "turn-1", status: "completed" } });
   await new Promise((resolve) => setTimeout(resolve, 20));
   check(
-    "a run that did not ask stays in the Codex app, and an unarchived thread still resumes",
-    !plain.calls.includes("thread/archive") && plain.calls.includes("thread/resume") && !plain.calls.includes("thread/start"),
+    "a run that did not ask stays in the Codex app, unread, and an unarchived thread still resumes",
+    !plain.calls.includes("thread/archive") &&
+      !plain.calls.includes("thread/readState/update") &&
+      plain.calls.includes("thread/resume") &&
+      !plain.calls.includes("thread/start"),
     plain.calls,
   );
   adapter.connection = null;

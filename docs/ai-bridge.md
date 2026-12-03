@@ -558,6 +558,15 @@ fork re-archives its source. A failed archive is only a diagnostic. Checked on
 codex-cli 0.162.0-alpha.17.2 (2026-11-26); `ephemeral` threads were not used
 because they keep no rollout to resume.
 
+Archiving hid the thread from the list, but the turn the app-server had marked
+unread still counted in the app's unread number. So before archiving, the
+adapter marks the thread read with the experimental `thread/readState/update`
+(`operation: { type: "read" }`), at the revision the app-server gave in
+`thread/readState/changed`, which arrives just before `turn/completed`. A
+thread already read is left alone, and a failure is only a diagnostic. A run
+that did not ask to be archived keeps its unread mark. Checked on codex-cli
+0.171.0-alpha.13.2 (2026-12-03) with a real turn and on archived threads.
+
 ### What is sent
 
 - **New session**: stable prefix (ancestors, outline, pinned nodes), then the
