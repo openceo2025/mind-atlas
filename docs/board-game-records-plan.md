@@ -17,7 +17,7 @@ fixed board/editor layout on desktop and mobile. Multi-game selection remains
 future work.
 
 Shogi engine analysis is live in Hosted Public Mode: one `AI` button analyzes
-the active position with YaneuraOu and Suisho5 on the service host, writes the
+the active position with YaneuraOu and Tuyoura-Ou 11 micro on the service host, writes the
 evaluation, best move and reading into the node body, and turns the first five
 moves of that reading into ordinary record nodes. Chess and Go analysis are not
 implemented. Local Developer Mode does not offer analysis, because the engine
@@ -922,9 +922,11 @@ seconds a search would have.
 
 `server/shogi-engine.mjs` owns one long-lived USI process:
 
-- The engine starts once, loads `nn.bin` once, and stays warm. Loading a 64 MB
-  evaluation file per request would cost more than the search.
-- `FV_SCALE` is set to 24 for Suisho5. The engine default of 16 produces a
+- The engine starts once, loads `nn.bin` and `progress.bin` once, and stays
+  warm. Starting a process and loading the network per request would cost more
+  than the search.
+- `FV_SCALE` is set to 24, the value Tuyoura-Ou 11 micro is released with (it
+  was 24 for Suisho5 as well). The engine default of 16 produces a
   plausible but silently wrong evaluation with this file, so it is configured
   explicitly rather than inherited.
 - `NetworkDelay`, `NetworkDelay2` and `MinimumThinkingTime` are set to zero.

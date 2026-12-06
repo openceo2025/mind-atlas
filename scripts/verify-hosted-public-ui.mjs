@@ -828,7 +828,7 @@ async function verifyHostedShogiAnalysis(page) {
     { timeout: 15_000 },
   );
   const text = await body.inputValue();
-  for (const fragment of ["評価値: +62（先手やや有利）", "最善手: ", "読み筋: ", "やねうら王 + 水匠5（5秒"]) {
+  for (const fragment of ["評価値: +62（先手やや有利）", "最善手: ", "読み筋: ", "やねうら王 + つようら王11micro（5秒"]) {
     if (!text.includes(fragment)) throw new Error(`The analysis block is missing ${fragment}:\n${text}`);
   }
 
@@ -1051,7 +1051,7 @@ function providerLabel(id) {
  */
 function createMockShogiAnalysis(sfen) {
   return {
-    engine: { id: "yaneuraou-suisho5", name: "YaneuraOu NNUE", label: "やねうら王 + 水匠5" },
+    engine: { id: "yaneuraou-tuyoura11micro", name: "YaneuraOu NNUE", label: "やねうら王 + つようら王11micro" },
     analyzedAt: new Date().toISOString(),
     sfen,
     sideToMove: sfen.split(" ")[1] === "w" ? "gote" : "sente",

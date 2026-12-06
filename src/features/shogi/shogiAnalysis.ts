@@ -3,6 +3,13 @@ import type { AtlasNode, ShogiAnalysisResult, ShogiRecordContent } from "../../t
 import { boardMoveIdentity } from "../board/boardMoveIdentity.ts";
 
 /**
+ * The engine the service runs, named the way the record shows it. The service
+ * sends its own label with every answer; this is only what a failure, which has
+ * no answer to carry one, is signed with.
+ */
+export const DEFAULT_SHOGI_ENGINE_LABEL = "やねうら王 + つようら王11micro";
+
+/**
  * Engine analysis, as the record sees it.
  *
  * Two products come out of one engine answer: a human-readable block appended
@@ -112,7 +119,7 @@ export function formatShogiAnalysisTimestamp(value: string): string {
  * a position someone already analyzed far more deeply than that.
  */
 function engineLine(result: ShogiAnalysisResult): string {
-  const label = result.engine.label || "やねうら王 + 水匠5";
+  const label = result.engine.label || DEFAULT_SHOGI_ENGINE_LABEL;
   const at = formatShogiAnalysisTimestamp(result.analyzedAt);
   if (result.book) return `${label}（定跡） ${at}`;
   const seconds = Math.round(result.movetimeMs / 100) / 10;
@@ -139,7 +146,7 @@ export function formatShogiAnalysisEntry(result: ShogiAnalysisResult, steps: Sho
  * the position that was actually analyzed.
  */
 export function formatShogiAnalysisStamp(result: ShogiAnalysisResult): string {
-  const label = result.engine.label || "やねうら王 + 水匠5";
+  const label = result.engine.label || DEFAULT_SHOGI_ENGINE_LABEL;
   const source = result.book ? "定跡" : "読み筋";
   return `${label} の${source}から作成 ${formatShogiAnalysisTimestamp(result.analyzedAt)}`;
 }

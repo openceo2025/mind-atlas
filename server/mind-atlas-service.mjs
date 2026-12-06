@@ -145,6 +145,11 @@ const shogiAnalysisMovetimeMs = readIntEnv("MIND_ATLAS_SHOGI_ANALYSIS_MOVETIME_M
 const shogiAnalysisTimeoutMs = readIntEnv("MIND_ATLAS_SHOGI_ANALYSIS_TIMEOUT_MS", 30000);
 const shogiAnalysisRateLimitMax = readIntEnv("MIND_ATLAS_RATE_LIMIT_SHOGI_ANALYSIS_MAX", 10);
 const shogiAnalysisConcurrentRequests = readIntEnv("MIND_ATLAS_SHOGI_ANALYSIS_CONCURRENT_REQUESTS", 1);
+// The evaluation file is what decides the answer, so it is the "model" in
+// analytics; YaneuraOu is only the search that drives it.
+const SHOGI_ENGINE_MODEL = "tuyoura11micro";
+const SHOGI_ENGINE_ID = `yaneuraou-${SHOGI_ENGINE_MODEL}`;
+const SHOGI_ENGINE_LABEL = "やねうら王 + つようら王11micro";
 const shogiAnalysisPvMaxLength = readIntEnv("MIND_ATLAS_SHOGI_ANALYSIS_PV_MAX", 24);
 const shogiAnalysisEnabled = readBoolEnv("MIND_ATLAS_SHOGI_ANALYSIS_ENABLED", true);
 const sessionIdleDays = readIntEnv("MIND_ATLAS_SESSION_IDLE_DAYS", 7);
@@ -1034,7 +1039,7 @@ async function handleShogiAnalysis(request, response) {
   await recordServerAnalyticsEventSafe("ai_request_started", {
     userId: user.id,
     pageGroup: "app",
-    properties: { feature: "shogi_analysis", provider: "yaneuraou", model: "suisho5" },
+    properties: { feature: "shogi_analysis", provider: "yaneuraou", model: SHOGI_ENGINE_MODEL },
   });
 
   let engineResult;
@@ -1062,7 +1067,7 @@ async function handleShogiAnalysis(request, response) {
       properties: {
         feature: "shogi_analysis",
         provider: "yaneuraou",
-        model: "suisho5",
+        model: SHOGI_ENGINE_MODEL,
         duration_ms: Date.now() - startedAt,
         error_code: error instanceof ServiceError ? stringValue(error.code) || "engine_error" : "engine_unreachable",
       },
@@ -1077,15 +1082,15 @@ async function handleShogiAnalysis(request, response) {
     properties: {
       feature: "shogi_analysis",
       provider: "yaneuraou",
-      model: "suisho5",
+      model: SHOGI_ENGINE_MODEL,
       duration_ms: Date.now() - startedAt,
     },
   });
   sendJson(response, 200, {
     engine: {
-      id: "yaneuraou-suisho5",
+      id: SHOGI_ENGINE_ID,
       name: stringValue(engineResult?.engineName),
-      label: stringValue(engineResult?.label) || "やねうら王 + 水匠5",
+      label: stringValue(engineResult?.label) || SHOGI_ENGINE_LABEL,
     },
     analyzedAt: new Date().toISOString(),
     sfen,

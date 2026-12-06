@@ -16,7 +16,7 @@ const START_SFEN = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b 
 
 function analysisResult(patch: Partial<ShogiAnalysisResult> = {}): ShogiAnalysisResult {
   return {
-    engine: { id: "yaneuraou-suisho5", name: "YaneuraOu NNUE 9.40", label: "やねうら王 + 水匠5" },
+    engine: { id: "yaneuraou-tuyoura11micro", name: "YaneuraOu NNUE 9.80git", label: "やねうら王 + つようら王11micro" },
     analyzedAt: "2026-08-23T12:40:00.000Z",
     sfen: START_SFEN,
     sideToMove: "sente",
@@ -127,7 +127,7 @@ const entryLines = entry.split("\n");
 if (entryLines[0] !== "評価値: +62（先手やや有利）") throw new Error(`The evaluation must lead the block:\n${entry}`);
 if (entryLines[1] !== "最善手: ▲７六歩") throw new Error(`The best move must follow the evaluation:\n${entry}`);
 if (!entryLines[2].startsWith("読み筋: ▲７六歩 △３四歩")) throw new Error(`The reading must follow the best move:\n${entry}`);
-if (entryLines[3] !== "やねうら王 + 水匠5（5秒 / 深さ24） 2026-08-23 21:40") {
+if (entryLines[3] !== "やねうら王 + つようら王11micro（5秒 / 深さ24） 2026-08-23 21:40") {
   throw new Error(`Provenance must close the block, not open it:\n${entry}`);
 }
 if (entryLines.length !== 4) throw new Error(`The block must be exactly four lines:\n${entry}`);
@@ -157,13 +157,13 @@ if (stamp.includes("評価値")) throw new Error("Generated move nodes must not 
 const bookResult = analysisResult({ book: true, depth: 0, seldepth: 0, nodes: 0, nps: 0, elapsedMs: 47, score: { kind: "cp", sente: 44 }, bestMove: "7g7f", pv: ["7g7f", "8c8d"] });
 const bookSteps = buildShogiAnalysisLine(START_SFEN, 0, bookResult.pv, 24);
 const bookEntry = formatShogiAnalysisEntry(bookResult, bookSteps);
-if (!bookEntry.includes("やねうら王 + 水匠5（定跡）")) throw new Error(`A book answer must say so:\n${bookEntry}`);
+if (!bookEntry.includes("やねうら王 + つようら王11micro（定跡）")) throw new Error(`A book answer must say so:\n${bookEntry}`);
 if (bookEntry.includes("秒")) throw new Error("A book answer must not claim a search budget it never spent.");
 if (!bookEntry.includes("最善手: ▲７六歩")) throw new Error("A book answer must still name the move.");
 if (!formatShogiAnalysisStamp(bookResult).includes("定跡から作成")) throw new Error("Nodes from a book line must say they came from the book.");
 console.log("verify:shogi-analysis:book-answer:passed");
 
-const failure = formatShogiAnalysisFailure("やねうら王 + 水匠5", "The shogi engine did not answer in time.", "2026-08-23T12:40:00.000Z");
+const failure = formatShogiAnalysisFailure("やねうら王 + つようら王11micro", "The shogi engine did not answer in time.", "2026-08-23T12:40:00.000Z");
 if (!failure.includes("error: The shogi engine did not answer in time.")) throw new Error("Failures must record the reason.");
 console.log("verify:shogi-analysis:body-text:passed");
 

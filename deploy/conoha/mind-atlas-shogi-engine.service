@@ -1,5 +1,5 @@
 [Unit]
-Description=Mind Atlas shogi engine bridge (YaneuraOu + Suisho5)
+Description=Mind Atlas shogi engine bridge (YaneuraOu + Tuyoura-Ou 11 micro)
 After=network.target
 # The bridge lives in the same deployed tree as the web service, so a deploy
 # that changes server/shogi-engine.mjs must reach it too. PartOf propagates the

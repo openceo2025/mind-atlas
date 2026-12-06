@@ -1,7 +1,7 @@
 /**
  * Shogi engine bridge.
  *
- * Wraps one long-lived USI engine process (YaneuraOu + Suisho5) behind a small
+ * Wraps one long-lived USI engine process (YaneuraOu + Tuyoura-Ou 11 micro) behind a small
  * localhost HTTP service. The engine is a single shared CPU resource, so every
  * request is serialized through one queue: the public service already limits
  * each account to one in-flight analysis, and this queue is the second line of
@@ -17,7 +17,9 @@ const port = readIntEnv("MIND_ATLAS_SHOGI_ENGINE_PORT", 8787);
 const enginePath = getEnv("MIND_ATLAS_SHOGI_ENGINE_PATH", "/opt/shogi/bin/yaneuraou");
 const evalDir = getEnv("MIND_ATLAS_SHOGI_EVAL_DIR", "/opt/shogi/eval");
 const engineThreads = readIntEnv("MIND_ATLAS_SHOGI_ENGINE_THREADS", 2);
-const engineHashMb = readIntEnv("MIND_ATLAS_SHOGI_ENGINE_HASH_MB", 128);
+// A five-second search visits two to three and a half million nodes; 64 MB of
+// transposition table holds about six million entries, so more buys nothing.
+const engineHashMb = readIntEnv("MIND_ATLAS_SHOGI_ENGINE_HASH_MB", 64);
 const engineFvScale = readIntEnv("MIND_ATLAS_SHOGI_ENGINE_FV_SCALE", 24);
 const defaultMovetimeMs = readIntEnv("MIND_ATLAS_SHOGI_ENGINE_MOVETIME_MS", 5000);
 const maxMovetimeMs = readIntEnv("MIND_ATLAS_SHOGI_ENGINE_MAX_MOVETIME_MS", 15000);
@@ -25,7 +27,7 @@ const readyTimeoutMs = readIntEnv("MIND_ATLAS_SHOGI_ENGINE_READY_TIMEOUT_MS", 60
 const searchGraceMs = readIntEnv("MIND_ATLAS_SHOGI_ENGINE_SEARCH_GRACE_MS", 10000);
 const queueMaxLength = readIntEnv("MIND_ATLAS_SHOGI_ENGINE_QUEUE_MAX", 12);
 const requestMaxBytes = readIntEnv("MIND_ATLAS_SHOGI_ENGINE_MAX_BYTES", 8 * 1024);
-const engineLabel = getEnv("MIND_ATLAS_SHOGI_ENGINE_LABEL", "やねうら王 + 水匠5");
+const engineLabel = getEnv("MIND_ATLAS_SHOGI_ENGINE_LABEL", "やねうら王 + つようら王11micro");
 const bookFile = getEnv("MIND_ATLAS_SHOGI_BOOK_FILE", "user_book1.db");
 const bookDir = getEnv("MIND_ATLAS_SHOGI_BOOK_DIR", "");
 const bookPvMoves = readIntEnv("MIND_ATLAS_SHOGI_BOOK_PV_MOVES", 24);

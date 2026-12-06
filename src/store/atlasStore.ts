@@ -33,6 +33,7 @@ import {
 } from "../layout/atlasLayout";
 import { requestHostedShogiAnalysis } from "../hosted/serviceClient";
 import {
+  DEFAULT_SHOGI_ENGINE_LABEL,
   SHOGI_ANALYSIS_MAX_LINE_NODES,
   prependShogiAnalysisEntry,
   appendShogiAnalysisLine,
@@ -1374,7 +1375,7 @@ export const useAtlasStore = create<AtlasStore>((set, get) => ({
       if (!target || !targetContent) return { shogiAnalysisNodeId: null };
 
       if (!result) {
-        const body = prependShogiAnalysisEntry(target.body, formatShogiAnalysisFailure(SHOGI_ENGINE_LABEL, failure));
+        const body = prependShogiAnalysisEntry(target.body, formatShogiAnalysisFailure(DEFAULT_SHOGI_ENGINE_LABEL, failure));
         const atlasRoot = updateNodeById(current.atlasRoot, nodeId, (item) => ({
           ...item,
           body,
@@ -5387,8 +5388,6 @@ function aiResultNotificationKind(mode: AiExecutionMode): NotificationPulseKind 
   if (mode === "claude") return "claude";
   return "needs_review";
 }
-
-const SHOGI_ENGINE_LABEL = "やねうら王 + 水匠5";
 
 function createNotificationPulse(nodeId: string, kind: NotificationPulseKind, title: string): NotificationPulse {
   return {
