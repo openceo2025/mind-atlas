@@ -456,33 +456,63 @@ Shogi position analysis runs as a second unit on the same host. It is the only
 service that can talk to the engine, and nginx never exposes it: it listens on
 `127.0.0.1:8787` and the web service reaches it from localhost.
 
-Install the engine and its evaluation file under `/opt/shogi` first:
+Install the engine and its evaluation file under `/opt/shogi` first. The
+evaluation file is Tuyoura-Ou 11 micro (つようら王11micro), MIT licensed and
+published by the YaneuraOu project. Its network,
+`SFNN_ka2_2048_8_64_progress8`, is not the stock NNUE shape, so the engine is
+built for it, from the upstream commit that was current when the file was
+released:
 
 ```bash
-sudo apt-get install -y clang lld make git 7zip
-sudo mkdir -p /opt/shogi && cd /opt/shogi
-sudo git clone --depth 1 https://github.com/yaneurao/YaneuraOu.git
-cd YaneuraOu/source
-sudo nice -n 19 make -j3 normal COMPILER=clang++ TARGET_CPU=AVX512VNNI YANEURAOU_EDITION=YANEURAOU_ENGINE_NNUE
-sudo cp YaneuraOu-by-gcc /opt/shogi/bin/yaneuraou
+sudo apt-get install -y clang lld make git 7zip python3
+sudo mkdir -p /opt/shogi/bin /opt/shogi/dist && cd /opt/shogi
+sudo git clone https://github.com/yaneurao/YaneuraOu.git
+cd YaneuraOu && sudo git checkout 32165a8ded29e5fd1bcbd2fa5dbf2eeb6725bd0f && cd source
+sudo nice -n 19 make -j3 normal PYTHON=python3 COMPILER=clang++ TARGET_CPU=AVX512VNNI \
+  YANEURAOU_EDITION=YANEURAOU_ENGINE_SFNN_ka2_2048_8_64_progress8
+sudo cp YaneuraOu-by-gcc /opt/shogi/bin/yaneuraou-9.80-tuyo11micro-AVX512VNNI
+sudo ln -sfn /opt/shogi/bin/yaneuraou-9.80-tuyo11micro-AVX512VNNI /opt/shogi/bin/yaneuraou
 ```
 
 `lld` is required: the LTO build passes `-fuse-ld=lld` and fails without it.
-Pick `TARGET_CPU` from `lscpu`; the current host reports `avx512_vnni`, and
-`AVX512VNNI` measured about 10% faster there than `AVX2`. Build both and
-compare with a fixed `go movetime` search before choosing — and hold the
-engine's stdin open while measuring, because YaneuraOu treats EOF as a quit and
-will answer from depth 1 with zero nodes otherwise.
+`PYTHON=python3` is required too: the Makefile generates the network's
+architecture header with a Python script and calls plain `python`, which this
+host does not have. Pick `TARGET_CPU` from `lscpu`; the current host reports
+`avx512_vnni`. Build both `AVX512VNNI` and `AVX2` and compare with a fixed
+`go movetime` search before choosing (for this network they measured within 5%
+of each other, about 650k nodes per second on two threads) — and hold the engine's stdin open while
+measuring, because YaneuraOu treats EOF as a quit and will answer from depth 1
+with zero nodes otherwise.
 
-The evaluation file is Suisho5, pinned by release:
+Do not build from a commit older than 2026-09-09 (`e47d460`): that is where
+`progress.bin` took its current format, and an older engine reads this file at
+the wrong offsets. Check any build before using it with a fixed-depth search
+from the start position, `Threads 1`, `USI_Hash 64`, `go depth 14`: this file
+must answer `cp 68`, 55,317 nodes, `bestmove 2g2f`, the figures the upstream
+port published. A wrong build still loads and searches; only the numbers give
+it away.
+
+The evaluation file comes from the project's own storage, linked from its
+release post (https://yaneurao.fanbox.cc/posts/12761272):
 
 ```bash
-curl -fsSL -o /opt/shogi/dist/Suisho5.7z \
-  https://github.com/yaneurao/YaneuraOu/releases/download/suisho5/Suisho5.7z
-# sha256 6734e3a3d28e67b9206c3442f6d10f16148138327dff811cadedfcf581f79809
-sudo 7z x -o/opt/shogi/eval /opt/shogi/dist/Suisho5.7z   # nn.bin, 64,217,066 bytes
+curl -fsSL -o /opt/shogi/dist/TuyouraOu11micro-SFNN_ka2_2048_8_64_progress8-epoch0010-20261001.7z \
+  https://storage.yaneu.com/yaneuraou/TuyouraOu11micro-SFNN_ka2_2048_8_64_progress8-epoch0010-20261001.7z
+# sha256 d1326e9a620c30d40ae553259dd0b6828d2f4e9fca3b6ab9440566579ab0e8c2
+sudo 7z x -o/opt/shogi/eval /opt/shogi/dist/TuyouraOu11micro-*.7z
+# nn.bin 3,864,610 bytes, progress.bin 1,003,104 bytes, eval_options.txt (FV_SCALE 24)
 sudo chmod -R a+rX /opt/shogi
 ```
+
+`nn.bin` and `progress.bin` must sit in the same directory; the network picks
+one of eight output stacks by game progress, and that comes from
+`progress.bin`.
+
+The host ran Suisho5 (`halfkp_256x2-32-32`, 64 MB) until 2026-12-06. It is
+kept in `/opt/shogi/eval-suisho5` with its engine at
+`/opt/shogi/bin/yaneuraou-AVX512VNNI`; going back is pointing the
+`yaneuraou` symlink at that binary, swapping the two eval directories, and
+restarting `mind-atlas-shogi-engine`.
 
 The opening book is the new petashock book, 2.25 million positions, MIT
 licensed and published by the same project:
@@ -515,9 +545,13 @@ Its `MIND_ATLAS_SHOGI_*` settings come from the same `.env.service`.
 `CPUWeight=20` is the setting that protects the site. One search saturates its
 threads for the whole movetime, so on this 4 vCPU host the engine is deliberately
 given a lower scheduling weight than the web service: browsing wins the CPU
-whenever it wants it and analysis fills the gaps. Resident cost is about 400 MB
-(64 MB evaluation weights, a 128 MB transposition table, two search threads and
-the Node bridge), capped by `MemoryMax=700M`.
+whenever it wants it and analysis fills the gaps. The engine's resident cost is
+about 300 MB, capped by `MemoryMax=700M`. Most of it is not the network: each
+search thread carries about 110 MB of history tables, and the transposition
+table is 64 MB. A five-second search visits two to three and a half million
+nodes, which that table holds with room to spare; 128 MB measured no deeper.
+The network itself is under 5 MB. Suisho5's 64 MB network and a 128 MB table
+put the same engine at about 400 MB.
 
 ## nginx And HTTPS
 
