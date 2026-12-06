@@ -108,6 +108,24 @@ type DropArrowLayout = {
   arrows: Array<{ id: string; from: [number, number]; to: [number, number] }>;
 };
 
+const EMPTY_DROP_ARROW_LAYOUT: DropArrowLayout = { width: 0, height: 0, strokeWidth: 0, markerWidth: 0, markerHeight: 0, arrows: [] };
+
+function sameDropArrowLayout(a: DropArrowLayout, b: DropArrowLayout): boolean {
+  const near = (x: number, y: number) => Math.abs(x - y) < 0.01;
+  return near(a.width, b.width)
+    && near(a.height, b.height)
+    && near(a.strokeWidth, b.strokeWidth)
+    && near(a.markerWidth, b.markerWidth)
+    && near(a.markerHeight, b.markerHeight)
+    && a.arrows.length === b.arrows.length
+    && a.arrows.every((arrow, index) => {
+      const other = b.arrows[index];
+      return arrow.id === other.id
+        && near(arrow.from[0], other.from[0]) && near(arrow.from[1], other.from[1])
+        && near(arrow.to[0], other.to[0]) && near(arrow.to[1], other.to[1]);
+    });
+}
+
 export function ShogiViewer({ enabled = true, onStatus }: ShogiViewerProps) {
   const atlasRoot = useAtlasStore((state) => state.atlasRoot);
   const selectedNodeId = useAtlasStore((state) => state.selectedNodeId);
@@ -151,7 +169,22 @@ export function ShogiViewer({ enabled = true, onStatus }: ShogiViewerProps) {
 
   const candidateArrows = useMemo(() => buildShogiCandidateArrows(variations, orientation), [variations, orientation]);
   const candidateTargets = useMemo(() => buildShogiCandidateTargets(candidateArrows), [candidateArrows]);
-  const [dropArrowLayout, setDropArrowLayout] = useState<DropArrowLayout>({ width: 0, height: 0, strokeWidth: 0, markerWidth: 0, markerHeight: 0, arrows: [] });
+  const [dropArrowLayout, setDropArrowLayout] = useState<DropArrowLayout>(EMPTY_DROP_ARROW_LAYOUT);
+  // The hand-to-board arrows are measured from the DOM a frame after a change,
+  // so the effect that measures them must re-run when the drops change, and only
+  // then. The move list is rebuilt on every render; an effect keyed on it re-ran
+  // on every render, cancelled its own pending frame, and stored a fresh layout
+  // that rendered again - a loop that ran every frame for as long as a record was
+  // open. While the universe animated after a move, each of its renders cancelled
+  // the measurement again, so the hand arrow surfaced a second late, or not at all
+  // before the next move. The key names what the measurement depends on; the ref
+  // hands the frame the candidates current when it fires.
+  const dropCandidates = candidateArrows.filter((candidate) => candidate.isDrop && candidate.dropRole);
+  const dropCandidateKey = dropCandidates
+    .map((candidate) => `${candidate.node.id}:${candidate.dropRole}:${candidate.to[0]},${candidate.to[1]}`)
+    .join("|");
+  const dropCandidatesRef = useRef(dropCandidates);
+  dropCandidatesRef.current = dropCandidates;
   const branchTail = currentNode ? findRecordTail(currentNode) : recordRoot ? findRecordTail(recordRoot) : null;
   const coordinateFiles = orientation === "sente" ? ["9", "8", "7", "6", "5", "4", "3", "2", "1"] : ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
   const coordinateRanks = orientation === "sente" ? JAPANESE_RANKS : [...JAPANESE_RANKS].reverse();
@@ -189,7 +222,7 @@ export function ShogiViewer({ enabled = true, onStatus }: ShogiViewerProps) {
     const shell = shellRef.current;
     const boardFrame = boardFrameRef.current;
     if (!shell || !boardFrame || !currentContent || !recordRoot) {
-      setDropArrowLayout({ width: 0, height: 0, strokeWidth: 0, markerWidth: 0, markerHeight: 0, arrows: [] });
+      setDropArrowLayout((previous) => (sameDropArrowLayout(previous, EMPTY_DROP_ARROW_LAYOUT) ? previous : EMPTY_DROP_ARROW_LAYOUT));
       return;
     }
     let frameId = 0;
@@ -201,8 +234,7 @@ export function ShogiViewer({ enabled = true, onStatus }: ShogiViewerProps) {
         const boardScale = boardRect.width / 900;
         const turnColor = currentContent.sfen.split(" ")[1] === "w" ? "gote" : "sente";
         const handHost = turnColor === orientation ? bottomHandRef.current : topHandRef.current;
-        const arrows = candidateArrows
-          .filter((candidate) => candidate.isDrop && candidate.dropRole)
+        const arrows = dropCandidatesRef.current
           .flatMap((candidate) => {
             const handPiece = handHost?.querySelector<HTMLElement>(`sg-hp-wrap piece.${candidate.dropRole}`);
             if (!handPiece) return [];
@@ -224,14 +256,17 @@ export function ShogiViewer({ enabled = true, onStatus }: ShogiViewerProps) {
         // same constants the board arrows use, so an arrow that starts in a
         // hand tray is the same weight and the same head as one that starts on
         // a square.
-        setDropArrowLayout({
+        const next: DropArrowLayout = {
           width: shellRect.width,
           height: shellRect.height,
           strokeWidth: CANDIDATE_ARROW_STROKE * boardScale,
           markerWidth: CANDIDATE_ARROWHEAD_SQUARES * SHOGI_SQUARE_UNITS * boardScale,
           markerHeight: CANDIDATE_ARROWHEAD_SQUARES * SHOGI_SQUARE_UNITS * boardScale,
           arrows,
-        });
+        };
+        // An unchanged measurement must not render: a render is what used to
+        // start the next measurement.
+        setDropArrowLayout((previous) => (sameDropArrowLayout(previous, next) ? previous : next));
       });
     };
     updateLayout();
@@ -244,7 +279,7 @@ export function ShogiViewer({ enabled = true, onStatus }: ShogiViewerProps) {
       resizeObserver?.disconnect();
       window.removeEventListener("resize", updateLayout);
     };
-  }, [candidateArrows, currentContent?.sfen, orientation, recordRoot?.id, libraryReady]);
+  }, [dropCandidateKey, currentContent?.sfen, orientation, recordRoot?.id, libraryReady]);
 
   if (!enabled || !recordRoot || !currentContent || !selectedNode) return null;
 
