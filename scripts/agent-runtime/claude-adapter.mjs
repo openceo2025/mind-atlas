@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { isClaudeOAuthAuthenticationError } from "./claude-auth-recovery.mjs";
-import { appendClaudeDefaultWebToolArgs, CLAUDE_ATLAS_TOOLS } from "./claude-cli-policy.mjs";
+import { appendClaudeDefaultWebToolArgs, appendClaudeWithheldToolArgs, CLAUDE_ATLAS_TOOLS } from "./claude-cli-policy.mjs";
 import { boundText, reduceCapabilities } from "./types.mjs";
 
 const FILE_WRITE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit", "ApplyPatch"]);
@@ -256,6 +256,8 @@ export class ClaudeAdapter {
     if (settings.authMode === "subscription" && settings.model) args.push("--model", settings.model);
     if (settings.reasoningEffort && settings.reasoningEffort !== "default") args.push("--effort", settings.reasoningEffort);
     if (settings.permissionMode && settings.permissionMode !== "default") args.push("--permission-mode", settings.permissionMode);
+    // MCP servers the run must not have, by whole server (OpenCEO ADR 0168).
+    appendClaudeWithheldToolArgs(args, settings.disallowedTools);
     // The instructions go in a file, never on the command line: Windows
     // refuses a command line over 32,767 characters (spawn ENAMETOOLONG), and
     // an employee's brief grows past that. The file is removed when the run

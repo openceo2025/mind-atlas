@@ -18,3 +18,18 @@ export function appendClaudeDefaultWebToolArgs(args, extra = []) {
   args.push("--allowedTools", [...CLAUDE_DEFAULT_WEB_TOOLS, ...extra].join(","));
   return args;
 }
+
+/**
+ * Whole MCP servers a run must not have, such as the ones the owner keeps out
+ * of a project's work (OpenCEO ADR 0168). Only `mcp__<server>` names are
+ * taken: anything else is dropped, so this can only take tools away.
+ * @param {string[]} args
+ * @param {unknown} value a comma-separated string or a list
+ */
+export function appendClaudeWithheldToolArgs(args, value) {
+  if (!Array.isArray(args)) throw new TypeError("Claude CLI args must be an array");
+  const list = Array.isArray(value) ? value : String(value ?? "").split(",");
+  const names = [...new Set(list.map((one) => String(one).trim()).filter((one) => /^mcp__[A-Za-z0-9_-]+$/.test(one)))];
+  if (names.length > 0) args.push("--disallowedTools", names.join(","));
+  return args;
+}

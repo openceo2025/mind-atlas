@@ -38,7 +38,7 @@ import { EvidenceStore, planEvidenceTransport, renderEvidenceReferenceBlock } fr
 import { checkAgentWorkspace } from "./agent-runtime/workspace-policy.mjs";
 import { createAgentRuntimeRoutes } from "./agent-runtime/bridge-routes.mjs";
 import { HandoffCoordinator } from "./agent-runtime/handoff-coordinator.mjs";
-import { appendClaudeDefaultWebToolArgs, CLAUDE_DEFAULT_WEB_TOOLS } from "./agent-runtime/claude-cli-policy.mjs";
+import { appendClaudeDefaultWebToolArgs, appendClaudeWithheldToolArgs, CLAUDE_DEFAULT_WEB_TOOLS } from "./agent-runtime/claude-cli-policy.mjs";
 import {
   buildClaudeLoginPowerShellScript,
   createClaudeAuthRecovery,
@@ -137,6 +137,14 @@ async function verifyClaudeWebToolPolicy() {
     JSON.stringify(CLAUDE_DEFAULT_WEB_TOOLS) === JSON.stringify(["WebSearch", "WebFetch"]),
     CLAUDE_DEFAULT_WEB_TOOLS,
   );
+  const withheld = appendClaudeWithheldToolArgs(["-p"], "mcp__Roblox_Studio, Bash, mcp__bad name,mcp__Roblox_Studio,mcp__github");
+  check(
+    "withheld MCP servers are denied by whole server, and nothing else",
+    JSON.stringify(withheld) === JSON.stringify(["-p", "--disallowedTools", "mcp__Roblox_Studio,mcp__github"]),
+    withheld,
+  );
+  const none = appendClaudeWithheldToolArgs(["-p"], undefined);
+  check("no withheld servers adds no flag", JSON.stringify(none) === JSON.stringify(["-p"]), none);
 }
 
 async function verifyClaudePlanLimitNormalization() {
