@@ -24,8 +24,11 @@ import {
   createModelCatalog,
   defaultEffortForModel,
   effortsForModel,
+  collectClaudeModelObservations,
   extractClaudeSubscriptionModels,
+  mergeClaudeModelObservations,
   modelDisplayName,
+  newestClaudeModelPerFamily,
 } from "./model-catalog.mjs";
 import { AtlasToolService } from "./agent-runtime/atlas-tool-service.mjs";
 import { AtlasLink, createAtlasLinkRoutes } from "./agent-runtime/atlas-link.mjs";
@@ -2147,6 +2150,60 @@ async function verifyModelCatalog() {
   const cached = await catalog.get("live");
   check("a cached entry is not refetched", cached === live && calls.length === 2, calls.length);
   catalog.stop();
+
+  // The native Claude state keeps only its last few models. What the bridge
+  // saw once stays proof for 120 days, so Fable does not come and go.
+  const day = 24 * 60 * 60 * 1000;
+  const kept = mergeClaudeModelObservations([], collectClaudeModelObservations({
+    clientDataCacheSlots: { fable: { model: "claude-fable-5-2", at: now - 10 * day } },
+  }, now), now);
+  const pushedOut = collectClaudeModelObservations({
+    clientDataCacheSlots: { opus: { model: "claude-opus-5-5", at: now }, sonnet: { model: "claude-sonnet-5-5", at: now } },
+  }, now);
+  const remembered = newestClaudeModelPerFamily(mergeClaudeModelObservations(kept, pushedOut, now));
+  check("a Claude model the native clients used stays after it leaves their state", remembered.includes("claude-fable-5-2") && remembered.includes("claude-opus-5-5") && remembered.includes("claude-sonnet-5-5"), remembered);
+  const expired = mergeClaudeModelObservations([{ model: "claude-fable-5-2", at: now - 121 * day }], pushedOut, now);
+  check("a kept Claude model is forgotten after 120 days", !expired.some((entry) => entry.model === "claude-fable-5-2"), expired);
+  const twice = mergeClaudeModelObservations([{ model: "claude-opus-5-5", at: now - day }], pushedOut, now);
+  check("a kept Claude model is kept once, at its latest sighting", twice.filter((entry) => entry.model === "claude-opus-5-5").length === 1 && twice.find((entry) => entry.model === "claude-opus-5-5").at === now, twice);
+  check("kept entries that are not Claude models are dropped", mergeClaudeModelObservations([{ model: "gpt-5.5", at: now }, { model: "claude-opus-5-5" }], [], now).length === 0);
+
+  // Listed is not usable: each listed Anthropic model is sent one token first.
+  const probes = [];
+  let answers = { "claude-fable-5-2": 200, "claude-mythos-1": 403, "claude-opus-5-5": 200, "claude-sonnet-5-5": 429, "claude-haiku-5-5": 200 };
+  const anthropicCatalog = createModelCatalog({
+    providers: [{ id: "anthropic", kind: "anthropic", baseUrl: "https://example.test/", apiKey: "k", fallbackModels: [] }],
+    fetchImpl: async (url, options) => {
+      if (url.endsWith("/v1/models?limit=200")) {
+        return { ok: true, status: 200, json: async () => ({ data: Object.keys(answers).map((id) => ({ id })) }) };
+      }
+      const body = JSON.parse(options.body);
+      probes.push({ url, model: body.model, maxTokens: body.max_tokens, key: options.headers["x-api-key"] });
+      const status = answers[body.model] ?? 404;
+      return { ok: status < 300, status, text: async () => (status < 300 ? "{}" : `{"error":{"type":"permission_error"}}`) };
+    },
+  });
+  const listed = (await anthropicCatalog.get("anthropic")).liveModels;
+  check("before probing no listed model counts as usable", anthropicCatalog.accessible("anthropic", listed).length === 0);
+  await anthropicCatalog.ensureAccess("anthropic", listed);
+  const usable = anthropicCatalog.accessible("anthropic", listed);
+  check("a listed model that answers one token is offered (Fable 5.2)", usable.includes("claude-fable-5-2"), usable);
+  check("the 5.5 models stay offered", ["claude-opus-5-5", "claude-haiku-5-5"].every((model) => usable.includes(model)), usable);
+  check("a listed model the key may not use is not offered", !usable.includes("claude-mythos-1"), usable);
+  check("a rate-limited first probe does not hide the model", usable.includes("claude-sonnet-5-5"), usable);
+  check("the probe is one token on the messages endpoint with the catalog's key", probes.length === 5 && probes.every((probe) => probe.url === "https://example.test/v1/messages" && probe.maxTokens === 1 && probe.key === "k"), probes);
+  await anthropicCatalog.ensureAccess("anthropic", listed);
+  check("an answered probe is not repeated while it is fresh", probes.length === 5, probes.length);
+  const state = anthropicCatalog.accessState("anthropic", "claude-mythos-1");
+  state.expiresAt = 0;
+  answers = { ...answers, "claude-mythos-1": 529 };
+  await anthropicCatalog.ensureAccess("anthropic", listed);
+  check("an outage does not turn a refused model into an offered one", !anthropicCatalog.accessible("anthropic", listed).includes("claude-mythos-1") && probes.length === 6, probes.length);
+  anthropicCatalog.configure("anthropic", { apiKey: "other" });
+  check("a new key must prove its access again", anthropicCatalog.accessible("anthropic", listed).length === 0);
+  const unprobed = createModelCatalog({ providers: [{ id: "openai", kind: "openai", baseUrl: "https://example.test/v1", apiKey: "k", fallbackModels: [] }], fetchImpl: async () => { throw new Error("must not be called"); } });
+  await unprobed.ensureAccess("openai", ["gpt-5.5"]);
+  check("only Anthropic models are probed", unprobed.accessible("openai", ["gpt-5.5"]).length === 0);
 }
 
 async function verifyModeSafety() {
@@ -2248,8 +2305,21 @@ async function verifyModeSafety() {
     !/claude-timeout-field|claudeSettings\.timeoutMs|codexSettings\.timeoutMs/.test(commandDock),
   );
   check("Claude API code options use only provider-confirmed models", /function providerCodeModels\(entry, providerId[\s\S]{0,180}entry\.liveModels/.test(localBridge));
-  check("Claude API code options exclude rollout-only families and keep older versions", /family !== "fable" && family !== "mythos"/.test(localBridge) && !/newestByFamily\.set\(family, model\)/.test(localBridge));
-  check("Claude plan code options list the API's models, not a list kept in the bridge", /providerCodeModels\(modelCatalog\.peek\("anthropic"\), "anthropic"\)/.test(localBridge) && !/CLAUDE_FAMILY_ALIASES/.test(localBridge));
+  check(
+    "Claude API code options offer what the key may use, not a list of names, and keep older versions",
+    /return modelCatalog\.accessible\("anthropic", anthropicListedModels\(models\)\)/.test(localBridge) &&
+      /ensureAnthropicModelAccess\(\{ force: refreshScope === "claude-api" \}\)/.test(localBridge) &&
+      /providerId === "anthropic"\s*\? await ensureAnthropicModelAccess\(\)/.test(localBridge) &&
+      !/family !== "fable" && family !== "mythos"/.test(localBridge) &&
+      !/newestByFamily\.set\(family, model\)/.test(localBridge),
+  );
+  check(
+    "Claude plan code options list the API's models, and rollout families only once the native clients used them",
+    /anthropicListedModels\(anthropic\.liveModels \?\? \[\]\)\.filter\(\(model\) => !isPlanRolloutFamily\(model\)\)/.test(localBridge) &&
+      /const native = readClaudeNativeModels\(\)/.test(localBridge) &&
+      /mergeClaudeModelObservations\(kept, observed, now\)/.test(localBridge) &&
+      !/CLAUDE_FAMILY_ALIASES/.test(localBridge),
+  );
 
   const atlasStore = await readRepoFile("src/store/atlasStore.ts");
   const claudeAuthRecovery = await readRepoFile("scripts/agent-runtime/claude-auth-recovery.mjs");

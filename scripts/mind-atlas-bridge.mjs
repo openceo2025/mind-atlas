@@ -2,7 +2,7 @@ import { createServer as createHttpServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, extname, join, relative, resolve } from "node:path";
@@ -29,8 +29,10 @@ import {
   createModelCatalog,
   defaultEffortForModel,
   effortsForModel,
-  extractClaudeSubscriptionModels,
+  collectClaudeModelObservations,
+  mergeClaudeModelObservations,
   modelDisplayName,
+  newestClaudeModelPerFamily,
 } from "./model-catalog.mjs";
 import { createHandoffCoordinator } from "./agent-runtime/handoff-coordinator.mjs";
 import { createAgentRunStore } from "./agent-runtime/run-journal.mjs";
@@ -754,7 +756,12 @@ server.on("error", (error) => {
 
 // Refresh the model catalogue once at startup, then periodically, so a model
 // released after the bridge was written still appears in the pickers.
-modelCatalog.start(readPositiveIntEnv("MIND_ATLAS_MODEL_REFRESH_MS", 30 * 60 * 1000));
+const modelRefreshMs = readPositiveIntEnv("MIND_ATLAS_MODEL_REFRESH_MS", 30 * 60 * 1000);
+modelCatalog.start(modelRefreshMs);
+// Which listed Anthropic models this key may really use is probed in the
+// background too, so the pickers rarely wait for it.
+void ensureAnthropicModelAccess();
+setInterval(() => void ensureAnthropicModelAccess(), modelRefreshMs).unref?.();
 
 agentRuntimeManager.init().then((state) => {
   console.log(`Agent runtime: codex=${codexRuntimePreference}, claude=${claudeRuntimePreference}, dir=${agentRuntimeDir}`);
@@ -1148,7 +1155,9 @@ async function assertCodeModelAvailable(provider, settings, requestedModel) {
   }
   const providerId = String(settings.baseUrl ?? "").toLowerCase().includes("deepseek") ? "deepseek" : "anthropic";
   const label = providerId === "deepseek" ? "DeepSeek" : "Anthropic";
-  const entry = await modelCatalog.get(providerId);
+  const entry = providerId === "anthropic"
+    ? await ensureAnthropicModelAccess()
+    : await modelCatalog.get(providerId);
   const models = providerCodeModels(entry, providerId);
   if (!models.length) {
     throw new BridgeError(503, `${label} model discovery failed. ${entry.error || "The provider returned no usable models."}`);
@@ -1741,7 +1750,7 @@ async function createCodexOptionsResponse(refreshScope = "") {
   // The Claude lists come from the API's own model list (cached by the
   // catalog), so it is read before answering.
   await Promise.all([
-    modelCatalog.get("anthropic", { force: refreshScope === "claude-api" }),
+    ensureAnthropicModelAccess({ force: refreshScope === "claude-api" }),
     modelCatalog.get("deepseek", { force: refreshScope === "claude-api" }),
   ]).catch(() => undefined);
   const codexDiscovery = refreshScope === "codex" || !codexModelDiscoveryCache
@@ -2371,14 +2380,72 @@ function buildClaudeApiModelOptions() {
 function providerCodeModels(entry, providerId = "") {
   const models = entry?.source === "live" && !entry.error ? (entry.liveModels ?? []) : [];
   if (providerId !== "anthropic") return models;
-  // Every model Anthropic's /v1/models lists, newest first, older versions
-  // included: the owner chooses from what the API actually offers, not from
-  // a list kept here. Rollout-only families stay out: listed, but not usable.
-  const usable = models.filter((model) => {
-    const family = /^claude-([a-z]+)/i.exec(model)?.[1]?.toLowerCase();
-    return Boolean(family) && family !== "fable" && family !== "mythos";
-  });
-  return [...new Set(usable)].sort(compareModelRecency);
+  // Every model Anthropic's /v1/models lists that this key really may use,
+  // newest first, older versions included: the owner chooses from what the
+  // API offers, not from a list kept here. Listed is not usable (Fable was
+  // listed for weeks before it answered), so each one must have passed a
+  // one-token request (ensureAnthropicModelAccess).
+  return modelCatalog.accessible("anthropic", anthropicListedModels(models));
+}
+
+function anthropicListedModels(models) {
+  return [...new Set(models.filter((model) => /^claude-[a-z]+/i.test(model)))].sort(compareModelRecency);
+}
+
+/** The Anthropic list, with every listed model's access probed. */
+async function ensureAnthropicModelAccess({ force = false } = {}) {
+  const entry = await modelCatalog.get("anthropic", { force }).catch(() => modelCatalog.peek("anthropic"));
+  if (entry?.source === "live" && !entry.error) {
+    await modelCatalog.ensureAccess("anthropic", anthropicListedModels(entry.liveModels ?? [])).catch(() => undefined);
+  }
+  return entry;
+}
+
+// The Claude plan and the API key are different accounts: the API letting the
+// key use Fable says nothing about the plan, and Claude Code silently falls
+// back to another model when the plan does not have it. These families are
+// offered on the plan only once the native Claude clients have used them.
+function isPlanRolloutFamily(model) {
+  const family = /^claude-([a-z]+)/i.exec(model)?.[1]?.toLowerCase();
+  return family === "fable" || family === "mythos";
+}
+
+function claudeNativeObservationsPath() {
+  return join(agentRuntimeDir, "claude-native-models.json");
+}
+
+/**
+ * Models the native Claude clients were seen using, kept for 120 days. Their
+ * own state holds only the last few models, so Fable disappeared from the
+ * plan list as soon as a few other models had been used.
+ */
+function readClaudeNativeModels() {
+  const now = Date.now();
+  let kept = [];
+  try {
+    const saved = JSON.parse(readFileSync(claudeNativeObservationsPath(), "utf8"));
+    kept = Array.isArray(saved?.observations) ? saved.observations : [];
+  } catch {
+    kept = [];
+  }
+  let observed = [];
+  let readError = "";
+  try {
+    const nativeState = JSON.parse(readFileSync(join(homedir(), ".claude.json"), "utf8"));
+    observed = collectClaudeModelObservations(nativeState, now);
+  } catch (error) {
+    readError = String(error?.message ?? error).slice(0, 240);
+  }
+  const merged = mergeClaudeModelObservations(kept, observed, now);
+  if (JSON.stringify(merged) !== JSON.stringify(kept)) {
+    try {
+      mkdirSync(agentRuntimeDir, { recursive: true });
+      writeFileSync(claudeNativeObservationsPath(), `${JSON.stringify({ observations: merged }, null, 2)}\n`);
+    } catch (error) {
+      console.warn(`[bridge] Claude native model observations could not be saved: ${String(error?.message ?? error).slice(0, 200)}`);
+    }
+  }
+  return { models: newestClaudeModelPerFamily(merged), readError };
 }
 
 function providerCodeDiscovery(entry, label) {
@@ -2401,17 +2468,12 @@ function providerCodeDiscovery(entry, label) {
 
 /** Claude Code Pro models observed in the native Claude client state. */
 function buildClaudeSubscriptionModelOptions() {
-  let models = [];
   let detail = "Claude native model cache did not contain a recently observed model.";
   let checkedAtMs = Date.now();
-  try {
-    const nativeStatePath = join(homedir(), ".claude.json");
-    const nativeState = JSON.parse(readFileSync(nativeStatePath, "utf8"));
-    models = extractClaudeSubscriptionModels(nativeState);
-    if (models.length) detail = "Models recently recognized by the signed-in native Claude clients.";
-  } catch (error) {
-    detail = `Claude native model cache could not be read: ${String(error?.message ?? error).slice(0, 240)}`;
-  }
+  const native = readClaudeNativeModels();
+  const models = native.models;
+  if (models.length) detail = "Models recently recognized by the signed-in native Claude clients.";
+  else if (native.readError) detail = `Claude native model cache could not be read: ${native.readError}`;
   const options = [];
   // The account default, then every model Anthropic's API lists right now
   // (discovered live, as on the VPS), then any the native clients recently
@@ -2419,7 +2481,10 @@ function buildClaudeSubscriptionModelOptions() {
   // (OpenCEO: only Opus 5.5 was offered when the native cache held nothing
   // else).
   options.push({ id: "account-default", model: "", displayName: "Claude account default", resolvedModel: "", supportedReasoningEfforts: claudeReasoningEfforts, defaultReasoningEffort: "default" });
-  const live = providerCodeModels(modelCatalog.peek("anthropic"), "anthropic");
+  const anthropic = modelCatalog.peek("anthropic");
+  const live = anthropic?.source === "live" && !anthropic.error
+    ? anthropicListedModels(anthropic.liveModels ?? []).filter((model) => !isPlanRolloutFamily(model))
+    : [];
   for (const model of live) {
     options.push({
       id: `api:${model}`,

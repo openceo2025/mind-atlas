@@ -11,6 +11,10 @@
 
 const DEFAULT_CACHE_MS = 10 * 60 * 1000;
 const DEFAULT_TIMEOUT_MS = 12_000;
+const ACCESS_PROBE_CONCURRENCY = 4;
+const ACCESS_OK_TTL_MS = 24 * 60 * 60 * 1000;
+const ACCESS_UNAVAILABLE_TTL_MS = 6 * 60 * 60 * 1000;
+const ACCESS_TRANSIENT_TTL_MS = 10 * 60 * 1000;
 
 /** Reasoning-capable families. Anything else only gets `default`. */
 const REASONING_PATTERNS = [
@@ -172,13 +176,26 @@ export function compareModelRecency(left, right) {
   return String(left).localeCompare(String(right));
 }
 
+const CLAUDE_OBSERVATION_MAX_AGE_MS = 120 * 24 * 60 * 60 * 1000;
+
 /**
  * Return only models the native Claude clients have recently used or explicitly
  * marked as accessible. `additionalModelOptionsCache` is deliberately ignored:
  * it can advertise a rollout model even when Claude Code silently falls back
  * to another model for this account.
  */
-export function extractClaudeSubscriptionModels(nativeState, now = Date.now(), maxAgeMs = 120 * 24 * 60 * 60 * 1000) {
+export function extractClaudeSubscriptionModels(nativeState, now = Date.now(), maxAgeMs = CLAUDE_OBSERVATION_MAX_AGE_MS) {
+  return newestClaudeModelPerFamily(collectClaudeModelObservations(nativeState, now, maxAgeMs));
+}
+
+/**
+ * Every `{ model, at }` the native Claude clients show as used or accessible.
+ * The native state keeps only the last few models it used, so the caller can
+ * keep these with mergeClaudeModelObservations: one use of Fable is still
+ * proof a week later, after other models have pushed it out of the native
+ * state.
+ */
+export function collectClaudeModelObservations(nativeState, now = Date.now(), maxAgeMs = CLAUDE_OBSERVATION_MAX_AGE_MS) {
   const candidates = [];
   const addCandidate = (value, observedAt = now) => {
     const model = String(value ?? "").trim();
@@ -206,9 +223,30 @@ export function extractClaudeSubscriptionModels(nativeState, now = Date.now(), m
       addCandidate(entry.model ?? entry.value ?? entry.id, entry.at ?? entry.updatedAt);
     }
   }
+  return candidates;
+}
 
+/**
+ * Kept observations plus new ones: one entry per model at its latest
+ * sighting, and nothing older than `maxAgeMs`.
+ */
+export function mergeClaudeModelObservations(kept, observed, now = Date.now(), maxAgeMs = CLAUDE_OBSERVATION_MAX_AGE_MS) {
+  const latest = new Map();
+  for (const entry of [...(Array.isArray(kept) ? kept : []), ...(Array.isArray(observed) ? observed : [])]) {
+    const model = String(entry?.model ?? "").trim();
+    const at = Number(entry?.at);
+    if (!/^claude-(opus|sonnet|haiku|fable|mythos)-\d/i.test(model) || !Number.isFinite(at)) continue;
+    if (now - at > maxAgeMs) continue;
+    if (!latest.has(model) || at > latest.get(model)) latest.set(model, at);
+  }
+  return [...latest.entries()]
+    .map(([model, at]) => ({ model, at }))
+    .sort((left, right) => compareModelRecency(left.model, right.model) || right.at - left.at);
+}
+
+export function newestClaudeModelPerFamily(observations) {
   const newestByFamily = new Map();
-  for (const candidate of candidates) {
+  for (const candidate of observations) {
     const family = /^claude-([a-z]+)/i.exec(candidate.model)?.[1]?.toLowerCase();
     if (!family) continue;
     const current = newestByFamily.get(family);
@@ -241,11 +279,87 @@ export class ModelCatalog {
     this.cache = new Map();
     this.inFlight = new Map();
     this.refreshTimer = null;
+    /** @type {Map<string, { available: boolean, status: string, reason: string, expiresAt: number }>} */
+    this.access = new Map();
+    this.accessInFlight = new Map();
   }
 
   configure(id, patch) {
     const existing = this.providers.get(id);
     if (existing) this.providers.set(id, { ...existing, ...patch });
+    // Access was proved with the old credential.
+    for (const key of [...this.access.keys()]) if (key.startsWith(`${id}:`)) this.access.delete(key);
+  }
+
+  /**
+   * Listed is not the same as usable: a model can be in /v1/models while the
+   * account is still refused it (Fable during its rollout). Sends the smallest
+   * real request, as the hosted service does, for each model whose last answer
+   * has expired. Anthropic only.
+   */
+  async ensureAccess(id, models) {
+    const provider = this.providers.get(id);
+    if (!provider || provider.kind !== "anthropic" || !credentialFor(provider)) return;
+    const pending = [...new Set(models)].filter((model) => !(this.access.get(`${id}:${model}`)?.expiresAt > Date.now()));
+    let next = 0;
+    const worker = async () => {
+      while (next < pending.length) {
+        const model = pending[next];
+        next += 1;
+        await this.#probeOnce(provider, model);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(ACCESS_PROBE_CONCURRENCY, pending.length) }, worker));
+  }
+
+  /** The models whose last access probe let them through, in the given order. */
+  accessible(id, models) {
+    return models.filter((model) => this.access.get(`${id}:${model}`)?.available === true);
+  }
+
+  accessState(id, model) {
+    return this.access.get(`${id}:${model}`);
+  }
+
+  #probeOnce(provider, model) {
+    const key = `${provider.id}:${model}`;
+    if (this.accessInFlight.has(key)) return this.accessInFlight.get(key);
+    const promise = this.#probeAnthropicModel(provider, model)
+      .catch((error) => ({ status: "transient", reason: String(error?.message ?? error).slice(0, 200) }))
+      .then((result) => {
+        const previous = this.access.get(key);
+        // A rate limit or an outage says nothing about the model: keep what
+        // was known, and give an unknown model the benefit of the doubt.
+        const available = result.status === "ok" || (result.status === "transient" && (previous?.available ?? true));
+        const ttl = result.status === "ok"
+          ? ACCESS_OK_TTL_MS
+          : result.status === "unavailable" ? ACCESS_UNAVAILABLE_TTL_MS : ACCESS_TRANSIENT_TTL_MS;
+        this.access.set(key, { available, status: result.status, reason: result.reason ?? "", expiresAt: Date.now() + ttl });
+        if (result.status === "unavailable") this.log(`[bridge] model probe: ${key} unavailable (${result.reason})`);
+      })
+      .finally(() => {
+        this.accessInFlight.delete(key);
+      });
+    this.accessInFlight.set(key, promise);
+    return promise;
+  }
+
+  async #probeAnthropicModel(provider, model) {
+    const response = await this.#fetchWithTimeout(`${trimSlash(provider.baseUrl)}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": credentialFor(provider),
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "OK" }] }),
+    });
+    if (response.ok) return { status: "ok" };
+    const text = typeof response.text === "function" ? await response.text().catch(() => "") : "";
+    const reason = `${response.status} ${String(text).replace(/\s+/g, " ").slice(0, 200)}`.trim();
+    const status = Number(response.status);
+    if (status === 408 || status === 409 || status === 429 || status >= 500) return { status: "transient", reason };
+    return { status: "unavailable", reason };
   }
 
   /** Refresh every credentialled provider once, then on an interval. */
