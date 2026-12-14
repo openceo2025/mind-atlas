@@ -87,6 +87,7 @@ async function main() {
     await verifyClaudeAuthRecovery(workDir);
     await verifyClaudeApprovalRoundTrip(workDir);
     await verifyClaudeAutoModeUnchecked(workDir);
+    await verifyClaudeBackgroundHold(workDir);
     await verifyClaudeLongInstructions(workDir);
     await verifyJournal(workDir);
     await verifyIdempotencyAndBounds(workDir);
@@ -603,6 +604,99 @@ process.stdin.on("data", (chunk) => {
     warning,
   );
   manual.manager.close();
+}
+
+async function verifyClaudeBackgroundHold(baseRoot) {
+  section("Claude background work keeps the run open");
+  const fakeClaudePath = join(baseRoot, "fake-claude-background.mjs");
+  await writeFile(fakeClaudePath, `
+const scenario = process.env.FAKE_BACKGROUND ?? "wakes";
+const say = (frame) => console.log(JSON.stringify(frame));
+let buffer = "";
+let started = false;
+process.stdin.resume();
+process.stdin.on("end", () => setTimeout(() => process.exit(0), 0));
+process.stdin.on("data", (chunk) => {
+  buffer += chunk.toString();
+  const lines = buffer.split(/\\r?\\n/);
+  buffer = lines.pop() ?? "";
+  for (const line of lines) {
+    if (!line.trim() || started) continue;
+    if (JSON.parse(line).type !== "user") continue;
+    started = true;
+    say({ type: "system", subtype: "init", session_id: "session-bg", model: "claude-test", tools: ["Bash"], mcp_servers: [], skills: [], agents: [] });
+    say({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "bg-1", task_type: "local_bash", description: "render the images" }, { task_id: "watch", task_type: "monitor", description: "watcher", ambient: true }] });
+    say({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "started" }] } });
+    say({ type: "result", subtype: "success", is_error: false, session_id: "session-bg", result: "started", num_turns: 2, duration_ms: 10, total_cost_usd: 0.09, usage: { input_tokens: 10, cache_read_input_tokens: 100, cache_creation_input_tokens: 1000, output_tokens: 20 } });
+    setTimeout(() => {
+      say({ type: "system", subtype: "task_notification", task_id: "bg-1", status: "completed" });
+      say({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "watch", task_type: "monitor", description: "watcher", ambient: true }] });
+      if (scenario !== "wakes") return;
+      say({ type: "system", subtype: "init", session_id: "session-bg", model: "claude-test", tools: ["Bash"], mcp_servers: [], skills: [], agents: [] });
+      say({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "the images are ready" }] } });
+      say({ type: "result", subtype: "success", is_error: false, session_id: "session-bg", result: "the images are ready", num_turns: 1, duration_ms: 5, total_cost_usd: 0.1, usage: { input_tokens: 1, cache_read_input_tokens: 2, cache_creation_input_tokens: 3, output_tokens: 4 } });
+    }, 400);
+  }
+});
+`, "utf8");
+
+  const runWith = async (name, env, claudeSettings, timing = {}) => {
+    const store = new AgentRunStore({ baseDir: join(baseRoot, `claude-background-${name}`) });
+    const manager = new AgentRuntimeManager({
+      store,
+      claudeRoutePreference: "stream-json",
+      claude: {
+        enabled: true,
+        workspace: baseRoot,
+        buildCommand: (args) => ({ command: process.execPath, args: [fakeClaudePath, ...args] }),
+        buildEnv: () => ({ ...process.env, ...env }),
+        ...timing,
+      },
+    });
+    await manager.init();
+    const started = await manager.startRun({ provider: "claude", workspace: baseRoot, prompt: "render and publish", sessionMode: "new", claudeSettings });
+    return { store, manager, runId: started.manifest.runId };
+  };
+
+  // Asked to wait: the first result does not end the run; the second does.
+  const held = await runWith("wakes", { FAKE_BACKGROUND: "wakes" }, { authMode: "api", permissionMode: "auto", waitForBackground: "true" });
+  await waitFor(async () => (await held.store.readEvents(held.runId, 0)).some((event) => event.kind === "warning" && event.code === "claude_waiting_for_background"), 5000);
+  const heldStatus = (await held.store.readManifest(held.runId))?.status;
+  check("a turn that ends with background work live leaves the run running", heldStatus === "running", heldStatus);
+  const waiting = (await held.store.readEvents(held.runId, 0)).find((event) => event.code === "claude_waiting_for_background");
+  check("the wait names the live, non-ambient background tasks", JSON.stringify(waiting?.tasks) === JSON.stringify(["render the images"]), waiting);
+  await waitFor(async () => (await held.store.readManifest(held.runId))?.status === "completed", 5000);
+  const heldFinal = await held.manager.describeRun(held.runId);
+  check("the turn Claude starts when the work finishes is part of the run", heldFinal.final?.text === "the images are ready", heldFinal.final);
+  const usages = (await held.store.readEvents(held.runId, 0)).filter((event) => event.kind === "usage_updated" && event.usage?.scope === "provider_session");
+  const last = usages.at(-1)?.usage ?? {};
+  check(
+    "the run's usage is the sum of its turns, and its cost the process's",
+    last.inputTokens === 11 && last.cachedInputTokens === 102 && last.cacheWriteInputTokens === 1003 && last.outputTokens === 24 && last.numTurns === 3 && last.costUsd === 0.1,
+    last,
+  );
+  held.manager.close();
+
+  // Not asked to wait (a conversation): the run ends with the first result.
+  const plain = await runWith("plain", { FAKE_BACKGROUND: "wakes" }, { authMode: "api", permissionMode: "default" });
+  await waitFor(async () => (await plain.store.readManifest(plain.runId))?.status === "completed", 5000);
+  const plainFinal = await plain.manager.describeRun(plain.runId);
+  check("a run not asked to wait ends with the first result", plainFinal.final?.text === "started", plainFinal.final);
+  plain.manager.close();
+
+  // The work ended but no turn followed: the run ends as it was, soon after.
+  const quiet = await runWith("quiet", { FAKE_BACKGROUND: "quiet" }, { authMode: "api", permissionMode: "auto", waitForBackground: "true" }, { backgroundSettleMs: 200 });
+  await waitFor(async () => (await quiet.store.readManifest(quiet.runId))?.status === "completed", 5000);
+  const quietFinal = await quiet.manager.describeRun(quiet.runId);
+  check("with no turn after the background work, the held result ends the run", quietFinal.final?.text === "started", quietFinal.final);
+  quiet.manager.close();
+
+  // Waited the longest hold: the run ends with what it had.
+  const capped = await runWith("capped", { FAKE_BACKGROUND: "quiet" }, { authMode: "api", permissionMode: "auto", waitForBackground: "true" }, { backgroundHoldMs: 150, backgroundSettleMs: 60_000 });
+  await waitFor(async () => (await capped.store.readManifest(capped.runId))?.status === "completed", 5000);
+  const cappedEvents = await capped.store.readEvents(capped.runId, 0);
+  check("a hold ends after the longest wait, saying so", cappedEvents.some((event) => event.code === "claude_background_hold_ended"), cappedEvents.map((event) => event.code ?? event.kind));
+  capped.manager.close();
 }
 
 async function verifyRedaction() {

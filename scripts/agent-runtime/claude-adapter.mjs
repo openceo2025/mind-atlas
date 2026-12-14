@@ -299,6 +299,11 @@ export class ClaudeAdapter {
       askWhenAutoModeCannotCheck:
         settings.permissionMode === "auto"
         && (settings.askWhenAutoModeCannotCheck === true || settings.askWhenAutoModeCannotCheck === "true"),
+      // Keep the run open while Claude's background work is live, so the
+      // turn Claude starts when it finishes is part of this run.
+      waitForBackground: settings.waitForBackground === true || settings.waitForBackground === "true",
+      backgroundHoldMs: this.options.backgroundHoldMs,
+      backgroundSettleMs: this.options.backgroundSettleMs,
     });
     this.runs.set(sink.runId, runProcess);
     runProcess.start();
@@ -348,9 +353,21 @@ export class ClaudeAdapter {
 }
 
 class ClaudeRunProcess {
-  constructor({ adapter, sink, sessionAction, requestedSessionId, workspace, env, spec, prompt, authMode, reauthenticate, instructionsFile = "", askWhenAutoModeCannotCheck = false }) {
+  constructor({ adapter, sink, sessionAction, requestedSessionId, workspace, env, spec, prompt, authMode, reauthenticate, instructionsFile = "", askWhenAutoModeCannotCheck = false, waitForBackground = false, backgroundHoldMs, backgroundSettleMs }) {
     this.adapter = adapter;
     this.askWhenAutoModeCannotCheck = askWhenAutoModeCannotCheck === true;
+    this.waitForBackground = waitForBackground === true;
+    this.backgroundHoldMs = Number.isFinite(backgroundHoldMs) ? backgroundHoldMs : CLAUDE_BACKGROUND_HOLD_MS;
+    this.backgroundSettleMs = Number.isFinite(backgroundSettleMs) ? backgroundSettleMs : CLAUDE_BACKGROUND_SETTLE_MS;
+    /** Claude's live background tasks (not ambient), by task id. */
+    this.background = new Map();
+    /** A turn's result kept while its background work runs. */
+    this.heldResult = null;
+    this.holdStartedAt = 0;
+    this.holdTimer = null;
+    this.settleTimer = null;
+    /** Token counts of the turns of this run so far. */
+    this.usageSoFar = { input: 0, cached: 0, write: 0, output: 0, turns: 0, durationMs: 0 };
     this.instructionsFile = instructionsFile;
     this.sink = sink;
     this.sessionAction = sessionAction;
@@ -452,6 +469,12 @@ class ClaudeRunProcess {
     if (this.buffer.trim()) {
       this.#handleLine(this.buffer.trim());
       this.buffer = "";
+    }
+    if (this.heldResult) {
+      // The process ended while its background work was awaited.
+      if (this.stopping) this.#finish("interrupted", "");
+      else this.#finish(this.heldResult.status, this.heldResult.failure);
+      return;
     }
     if (this.sawResult) return;
     if (this.stopping) {
@@ -594,6 +617,11 @@ class ClaudeRunProcess {
 
   async #onSystem(event) {
     const subtype = String(event.subtype ?? "");
+    if (subtype === "background_tasks_changed") {
+      this.#onBackgroundTasks(event.tasks);
+      return;
+    }
+    if (subtype === "init") this.#turnResumed();
     if (subtype === "init") {
       this.sessionId = String(event.session_id ?? "");
       this.model = String(event.model ?? "");
@@ -655,7 +683,42 @@ class ClaudeRunProcess {
     }
   }
 
+  /** Claude's live background tasks, replaced as a whole on every change. */
+  #onBackgroundTasks(tasks) {
+    this.background = new Map(
+      (Array.isArray(tasks) ? tasks : [])
+        .filter((one) => one && typeof one === "object" && one.ambient !== true && one.task_id)
+        .map((one) => [String(one.task_id), boundText(String(one.description ?? one.task_type ?? ""), 200)]),
+    );
+    if (this.heldResult && this.background.size === 0 && !this.settleTimer) {
+      // Claude starts a turn of its own when its background work ends. If
+      // none comes (a task stopped, an older CLI), the run ends as it was.
+      this.settleTimer = setTimeout(() => {
+        this.settleTimer = null;
+        this.#releaseHeld();
+      }, this.backgroundSettleMs);
+      this.settleTimer.unref?.();
+    }
+  }
+
+  /** A new turn of the same process: the held result is no longer the end. */
+  #turnResumed() {
+    if (this.settleTimer) {
+      clearTimeout(this.settleTimer);
+      this.settleTimer = null;
+    }
+  }
+
+  #releaseHeld() {
+    const held = this.heldResult;
+    if (!held || this.finished) return;
+    this.heldResult = null;
+    this.#finish(held.status, held.failure);
+    try { this.child?.kill(); } catch {}
+  }
+
   async #onAssistant(event) {
+    this.#turnResumed();
     const content = event?.message?.content ?? [];
     for (const block of content) {
       if (block?.type === "text" && block.text) {
@@ -771,26 +834,44 @@ class ClaudeRunProcess {
     const primaryModel = this.model && modelUsage[this.model] ? this.model : Object.keys(modelUsage)[0] ?? "";
     const primary = primaryModel ? modelUsage[primaryModel] : null;
     this.contextWindow = primary?.contextWindow ?? null;
+    // A run held for background work has more than one turn: its usage is
+    // their sum (total_cost_usd is already the whole process's).
+    const earlier = this.usageSoFar;
+    const first = earlier.turns === 0;
+    const sum = (before, value) => (first ? value ?? null : before + (value ?? 0));
+    const inputTokens = sum(earlier.input, usage.input_tokens);
+    const cachedInputTokens = sum(earlier.cached, usage.cache_read_input_tokens);
+    const cacheWriteInputTokens = sum(earlier.write, usage.cache_creation_input_tokens);
+    const outputTokens = sum(earlier.output, usage.output_tokens);
+    const numTurns = sum(earlier.turns, event.num_turns);
+    const durationMs = sum(earlier.durationMs, event.duration_ms);
+    this.usageSoFar = {
+      input: inputTokens ?? 0,
+      cached: cachedInputTokens ?? 0,
+      write: cacheWriteInputTokens ?? 0,
+      output: outputTokens ?? 0,
+      turns: Math.max(1, numTurns ?? 1),
+      durationMs: durationMs ?? 0,
+    };
     await this.sink.event({
       kind: "usage_updated",
       usage: {
         scope: "provider_session",
-        inputTokens: usage.input_tokens ?? null,
-        cachedInputTokens: usage.cache_read_input_tokens ?? null,
-        cacheWriteInputTokens: usage.cache_creation_input_tokens ?? null,
-        outputTokens: usage.output_tokens ?? null,
+        inputTokens,
+        cachedInputTokens,
+        cacheWriteInputTokens,
+        outputTokens,
         // Claude's real per-turn context occupancy is input + cache read +
         // cache creation. Never a character estimate.
-        totalTokens:
-          (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) + (usage.output_tokens ?? 0),
+        totalTokens: (inputTokens ?? 0) + (cachedInputTokens ?? 0) + (cacheWriteInputTokens ?? 0) + (outputTokens ?? 0),
         contextWindow: this.contextWindow,
         maxOutputTokens: primary?.maxOutputTokens ?? null,
         costUsd: event.total_cost_usd ?? null,
         serviceTier: usage.service_tier ?? "",
         model: primaryModel,
-        durationMs: event.duration_ms ?? null,
+        durationMs,
         ttftMs: event.ttft_ms ?? null,
-        numTurns: event.num_turns ?? null,
+        numTurns,
       },
     });
     const text = String(event.result ?? this.finalText ?? "");
@@ -814,10 +895,44 @@ class ClaudeRunProcess {
       : boundText(String(event.result ?? event.subtype ?? "Claude Code reported an error"), 8000);
     const failure = this.planLimitError || (isError && isClaudePlanLimitText(rawError) ? formatClaudePlanLimitError({}, rawError) : isError ? rawError : "");
     if (isError && await this.#recoverAuthentication(failure)) return;
+    if (!isError && this.#holdForBackground()) return;
+    this.heldResult = null;
     this.#finish(
       isError ? "failed" : "completed",
       this.#withAuthRecoveryDetail(failure),
     );
+  }
+
+  /**
+   * A turn that ends with background work still live is not the end of the
+   * run: Claude starts the next turn itself when the work finishes, as long
+   * as its input stays open (Claude Code 2.1.341, seen 2026-12-14).
+   */
+  #holdForBackground() {
+    if (!this.waitForBackground || this.stopping || this.background.size === 0) return false;
+    const now = Date.now();
+    if (!this.holdStartedAt) this.holdStartedAt = now;
+    const left = this.holdStartedAt + this.backgroundHoldMs - now;
+    if (left <= 0) return false;
+    this.heldResult = { status: "completed", failure: "" };
+    if (!this.holdTimer) {
+      this.holdTimer = setTimeout(() => {
+        this.holdTimer = null;
+        void this.sink.event({
+          kind: "warning",
+          code: "claude_background_hold_ended",
+          message: "The run stopped waiting for Claude's background work after the longest hold.",
+        }).finally(() => this.#releaseHeld());
+      }, left);
+      this.holdTimer.unref?.();
+    }
+    void this.sink.event({
+      kind: "warning",
+      code: "claude_waiting_for_background",
+      message: `Waiting for ${this.background.size} background task(s) before ending the run.`,
+      tasks: [...this.background.values()].slice(0, 10),
+    });
+    return true;
   }
 
   async #recoverAuthentication(failure) {
@@ -917,6 +1032,10 @@ class ClaudeRunProcess {
   #finish(status, error) {
     if (this.finished) return;
     this.finished = true;
+    if (this.holdTimer) clearTimeout(this.holdTimer);
+    if (this.settleTimer) clearTimeout(this.settleTimer);
+    this.holdTimer = null;
+    this.settleTimer = null;
     try { this.child?.stdin.end(); } catch {}
     removeInstructionsFile(this.instructionsFile);
     this.adapter.release(this.sink.runId);
@@ -948,6 +1067,14 @@ function removeInstructionsFile(path) {
 }
 
 const CLAUDE_INITIALIZE_REQUEST_ID = "mind-atlas-initialize";
+
+/**
+ * The longest a run waits for Claude's background work: Claude Code bounds a
+ * background command at 2 hours (Agent SDK 0.3.x changelog), plus margin.
+ */
+export const CLAUDE_BACKGROUND_HOLD_MS = 2 * 60 * 60 * 1000 + 10 * 60 * 1000;
+/** How long after the last background task ends a new turn may take to start. */
+export const CLAUDE_BACKGROUND_SETTLE_MS = 2 * 60 * 1000;
 
 /**
  * The actions a run refused because auto mode could not check them

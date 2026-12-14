@@ -67,6 +67,9 @@ export class AgentRuntimeManager {
         buildEnv: options.claude.buildEnv,
         reauthenticate: options.claude.reauthenticate,
         workspace: options.claude.workspace,
+        // Only tests shorten these; runs use the adapter's defaults.
+        backgroundHoldMs: options.claude.backgroundHoldMs,
+        backgroundSettleMs: options.claude.backgroundSettleMs,
       })
       : null;
   }
