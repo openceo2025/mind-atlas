@@ -293,6 +293,12 @@ export class ClaudeAdapter {
       authMode: settings.authMode === "subscription" ? "subscription" : "api",
       reauthenticate: this.options.reauthenticate,
       instructionsFile,
+      // Only where a person answers the requests (Claude Code 2.1.337 /
+      // Agent SDK 0.3.339): an action auto mode cannot check comes to
+      // can_use_tool, marked, instead of ending the run with is_error.
+      askWhenAutoModeCannotCheck:
+        settings.permissionMode === "auto"
+        && (settings.askWhenAutoModeCannotCheck === true || settings.askWhenAutoModeCannotCheck === "true"),
     });
     this.runs.set(sink.runId, runProcess);
     runProcess.start();
@@ -342,8 +348,9 @@ export class ClaudeAdapter {
 }
 
 class ClaudeRunProcess {
-  constructor({ adapter, sink, sessionAction, requestedSessionId, workspace, env, spec, prompt, authMode, reauthenticate, instructionsFile = "" }) {
+  constructor({ adapter, sink, sessionAction, requestedSessionId, workspace, env, spec, prompt, authMode, reauthenticate, instructionsFile = "", askWhenAutoModeCannotCheck = false }) {
     this.adapter = adapter;
+    this.askWhenAutoModeCannotCheck = askWhenAutoModeCannotCheck === true;
     this.instructionsFile = instructionsFile;
     this.sink = sink;
     this.sessionAction = sessionAction;
@@ -421,6 +428,14 @@ class ClaudeRunProcess {
       void this.#onClose(processAttempt, code);
     });
     try {
+      if (this.askWhenAutoModeCannotCheck) {
+        // The same initialize the Agent SDK sends first on this channel.
+        child.stdin.write(JSON.stringify({
+          type: "control_request",
+          request_id: CLAUDE_INITIALIZE_REQUEST_ID,
+          request: { subtype: "initialize", askWhenAutoModeCannotCheck: true },
+        }) + "\n");
+      }
       // Keep stdin open: Claude uses the same stdio channel to park on a
       // permission request until Mind Atlas sends a control_response.
       child.stdin.write(JSON.stringify({
@@ -493,6 +508,7 @@ class ClaudeRunProcess {
     const type = String(event?.type ?? "");
     if (type === "system") return this.#onSystem(event);
     if (type === "control_request") return this.#onControlRequest(event);
+    if (type === "control_response") return this.#onControlResponse(event);
     if (type === "stream_event") return this.#onStreamEvent(event);
     if (type === "assistant") return this.#onAssistant(event);
     if (type === "user") return this.#onUser(event);
@@ -526,6 +542,14 @@ class ClaudeRunProcess {
     this.sink.diagnostic(`unmapped claude event type ${type}`);
   }
 
+  #onControlResponse(event) {
+    const response = event?.response ?? {};
+    if (String(response.request_id ?? "") !== CLAUDE_INITIALIZE_REQUEST_ID) return;
+    if (String(response.subtype ?? "") !== "success") {
+      this.sink.diagnostic(`claude initialize was refused: ${boundText(String(response.error ?? response.subtype ?? ""), 300)}`);
+    }
+  }
+
   async #onControlRequest(event) {
     const request = event?.request;
     if (!request || request.subtype !== "can_use_tool") {
@@ -546,12 +570,16 @@ class ClaudeRunProcess {
       input,
       toolUseId: String(request.tool_use_id ?? ""),
     });
+    const autoModeUnchecked = request.auto_mode_unchecked === true;
     await this.sink.event({
       kind: "approval_requested",
       requestId,
       category: approvalCategoryForTool(toolName),
       toolName,
-      reason: boundText(String(request.description ?? "Permission is required for this tool."), 4000),
+      reason: boundText(String(request.description ?? (autoModeUnchecked ? "Auto mode could not check this action." : "Permission is required for this tool.")), 4000),
+      // Auto mode's safety check did not run for this call: whoever answers
+      // decides it alone, and an allow covers this call only.
+      ...(autoModeUnchecked ? { autoModeUnchecked: true } : {}),
       command: toolName === "Bash" || toolName === "PowerShell" ? boundText(String(input.command ?? ""), 4000) : "",
       // The file and what would be written, bounded, so whoever approves sees it.
       changes: claudeApprovalChanges(toolName, input),
@@ -771,7 +799,19 @@ class ClaudeRunProcess {
       await this.sink.event({ kind: "message_completed", text: boundText(text, 400_000) });
     }
     const isError = Boolean(event.is_error) || String(event.subtype ?? "") !== "success" || Boolean(this.planLimitError);
-    const rawError = boundText(String(event.result ?? event.subtype ?? "Claude Code reported an error"), 8000);
+    const unchecked = autoModeUncheckedDenials(event.permission_denials);
+    if (isError && unchecked.length > 0) {
+      await this.sink.event({
+        kind: "warning",
+        code: "claude_auto_mode_unchecked",
+        message: describeAutoModeUnchecked(unchecked),
+        denials: unchecked,
+      });
+    }
+    // With such denials the result holds Claude's last words, not an error.
+    const rawError = isError && unchecked.length > 0
+      ? describeAutoModeUnchecked(unchecked)
+      : boundText(String(event.result ?? event.subtype ?? "Claude Code reported an error"), 8000);
     const failure = this.planLimitError || (isError && isClaudePlanLimitText(rawError) ? formatClaudePlanLimitError({}, rawError) : isError ? rawError : "");
     if (isError && await this.#recoverAuthentication(failure)) return;
     this.#finish(
@@ -905,6 +945,34 @@ export function writeInstructionsFile(dir, runId, text) {
 function removeInstructionsFile(path) {
   if (!path) return;
   try { rmSync(path, { force: true }); } catch {}
+}
+
+const CLAUDE_INITIALIZE_REQUEST_ID = "mind-atlas-initialize";
+
+/**
+ * The actions a run refused because auto mode could not check them
+ * (`permission_denials[].auto_mode_unchecked`, Claude Code 2.1.337).
+ */
+export function autoModeUncheckedDenials(denials) {
+  if (!Array.isArray(denials)) return [];
+  return denials
+    .filter((one) => one && typeof one === "object" && typeof one.auto_mode_unchecked === "string" && one.auto_mode_unchecked)
+    .slice(0, 20)
+    .map((one) => {
+      const input = one.tool_input && typeof one.tool_input === "object" ? one.tool_input : {};
+      return {
+        toolName: boundText(String(one.tool_name ?? ""), 120),
+        reason: boundText(String(one.auto_mode_unchecked), 60),
+        command: boundText(String(input.command ?? input.file_path ?? input.url ?? ""), 400),
+      };
+    });
+}
+
+/** One line that names the failure, so nobody reads it as Claude's reply. */
+export function describeAutoModeUnchecked(denials) {
+  const tools = [...new Set(denials.map((one) => one.toolName).filter(Boolean))].join(", ");
+  const reasons = [...new Set(denials.map((one) => one.reason).filter(Boolean))].join(", ");
+  return `Claude Code's auto mode could not check ${denials.length} action(s) and refused them (${tools || "unknown tool"}; ${reasons}).`;
 }
 
 function approvalCategoryForTool(toolName) {

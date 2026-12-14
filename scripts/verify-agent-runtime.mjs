@@ -86,6 +86,7 @@ async function main() {
     await verifyClaudePlanLimitNormalization();
     await verifyClaudeAuthRecovery(workDir);
     await verifyClaudeApprovalRoundTrip(workDir);
+    await verifyClaudeAutoModeUnchecked(workDir);
     await verifyClaudeLongInstructions(workDir);
     await verifyJournal(workDir);
     await verifyIdempotencyAndBounds(workDir);
@@ -494,6 +495,114 @@ process.stdin.on("data", (chunk) => {
   check("Claude denial reaches the provider", denied.ok === true, denied);
   check("the journal records the denial decision", deniedEvents.some((event) => event.kind === "approval_resolved" && event.decision === "deny"), deniedEvents);
   denyManager.close();
+}
+
+async function verifyClaudeAutoModeUnchecked(baseRoot) {
+  section("Claude auto mode that cannot check an action");
+  const fakeClaudePath = join(baseRoot, "fake-claude-auto-unchecked.mjs");
+  const framesPath = join(baseRoot, "claude-auto-unchecked-frames.json");
+  await writeFile(fakeClaudePath, `
+import { writeFileSync } from "node:fs";
+let buffer = "";
+const frames = [];
+const scenario = process.env.FAKE_UNCHECKED ?? "ask";
+process.stdin.resume();
+process.stdin.on("data", (chunk) => {
+  buffer += chunk.toString();
+  const lines = buffer.split(/\\r?\\n/);
+  buffer = lines.pop() ?? "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const frame = JSON.parse(line);
+    frames.push(frame);
+    writeFileSync(${JSON.stringify(framesPath)} + "." + scenario, JSON.stringify(frames));
+    if (frame.type === "control_request" && frame.request?.subtype === "initialize") {
+      console.log(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: frame.request_id, response: { claude_code_version: "2.1.341" } } }));
+      continue;
+    }
+    if (frame.type === "user") {
+      console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "session-unchecked", model: "claude-test", tools: ["Bash"], mcp_servers: [], skills: [], agents: [], permissionMode: "auto" }));
+      if (scenario === "ask") {
+        console.log(JSON.stringify({ type: "control_request", request_id: "unchecked-1", request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "npm test" }, tool_use_id: "tool-unchecked-1", auto_mode_unchecked: true } }));
+      } else {
+        console.log(JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "I could not run the tests." }] } }));
+        console.log(JSON.stringify({ type: "result", subtype: "success", is_error: true, session_id: "session-unchecked", result: "I could not run the tests.", permission_denials: [{ tool_name: "Bash", tool_use_id: "tool-unchecked-2", tool_input: { command: "npm test" }, auto_mode_unchecked: "no_verdict" }], usage: { input_tokens: 1, output_tokens: 1 } }));
+        setTimeout(() => process.exit(1), 0);
+      }
+      continue;
+    }
+    if (frame.type === "control_response") {
+      console.log(JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "tests ran" }] } }));
+      console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "session-unchecked", result: "tests ran", usage: { input_tokens: 1, output_tokens: 1 } }));
+      setTimeout(() => process.exit(0), 0);
+    }
+  }
+});
+`, "utf8");
+
+  const runWith = async (name, env, claudeSettings) => {
+    const store = new AgentRunStore({ baseDir: join(baseRoot, `claude-unchecked-${name}`) });
+    const manager = new AgentRuntimeManager({
+      store,
+      claudeRoutePreference: "stream-json",
+      claude: {
+        enabled: true,
+        workspace: baseRoot,
+        buildCommand: (args) => ({ command: process.execPath, args: [fakeClaudePath, ...args] }),
+        buildEnv: () => ({ ...process.env, ...env }),
+      },
+    });
+    await manager.init();
+    const started = await manager.startRun({ provider: "claude", workspace: baseRoot, prompt: "run the tests", sessionMode: "new", claudeSettings });
+    return { store, manager, runId: started.manifest.runId };
+  };
+  const readFrames = async (scenario) => JSON.parse(await readFile(`${framesPath}.${scenario}`, "utf8"));
+
+  // Asked for: initialize first, then the unchecked call waits for a person.
+  const asked = await runWith("ask", { FAKE_UNCHECKED: "ask" }, { authMode: "api", permissionMode: "auto", askWhenAutoModeCannotCheck: "true" });
+  await waitFor(async () => (await asked.store.readManifest(asked.runId))?.status === "waiting_for_approval", 5000);
+  const askFrames = await readFrames("ask");
+  check(
+    "an auto mode run that has someone to ask sends initialize with askWhenAutoModeCannotCheck before the prompt",
+    askFrames[0]?.type === "control_request" && askFrames[0]?.request?.subtype === "initialize" && askFrames[0]?.request?.askWhenAutoModeCannotCheck === true && askFrames[1]?.type === "user",
+    askFrames,
+  );
+  const askEvents = await asked.store.readEvents(asked.runId, 0);
+  const unchecked = askEvents.find((event) => event.kind === "approval_requested");
+  check(
+    "an action auto mode could not check becomes an approval marked autoModeUnchecked",
+    unchecked?.requestId === "unchecked-1" && unchecked?.autoModeUnchecked === true && unchecked?.command === "npm test" && /could not check/.test(unchecked?.reason ?? ""),
+    unchecked,
+  );
+  check("the initialize answer is not reported as an unmapped event", !askEvents.some((event) => /unmapped claude event type control_response/.test(JSON.stringify(event))), askEvents);
+  await asked.manager.resolveApproval(asked.runId, "unchecked-1", "allow");
+  await waitFor(async () => (await asked.store.readManifest(asked.runId))?.status === "completed", 5000);
+  check("the run goes on once the unchecked action is allowed", (await asked.manager.describeRun(asked.runId)).final?.text === "tests ran");
+  asked.manager.close();
+
+  // Not asked for (default mode, or nobody to ask): no initialize at all.
+  const manual = await runWith("plain", { FAKE_UNCHECKED: "plain" }, { authMode: "api", permissionMode: "default", askWhenAutoModeCannotCheck: "true" });
+  await waitFor(async () => (await manual.store.readManifest(manual.runId))?.status === "failed", 5000);
+  const plainFrames = await readFrames("plain");
+  check("a run outside auto mode sends no initialize", plainFrames[0]?.type === "user" && !plainFrames.some((frame) => frame.type === "control_request"), plainFrames);
+
+  // Refused anyway (the check gave no verdict): the failure says why.
+  const plainEvents = await manual.store.readEvents(manual.runId, 0);
+  const manifest = await manual.store.readManifest(manual.runId);
+  const described = await manual.manager.describeRun(manual.runId);
+  const failure = String(described.final?.error ?? manifest?.error ?? "");
+  check(
+    "a run auto mode refused unchecked fails naming the cause, not Claude's last words",
+    /auto mode could not check 1 action\(s\) and refused them \(Bash; no_verdict\)/.test(failure) && !/I could not run the tests/.test(failure),
+    { failure, described: described.final },
+  );
+  const warning = plainEvents.find((event) => event.kind === "warning" && event.code === "claude_auto_mode_unchecked");
+  check(
+    "the refused actions are recorded as a warning with tool, reason and command",
+    warning?.denials?.[0]?.toolName === "Bash" && warning?.denials?.[0]?.reason === "no_verdict" && warning?.denials?.[0]?.command === "npm test",
+    warning,
+  );
+  manual.manager.close();
 }
 
 async function verifyRedaction() {
