@@ -245,12 +245,13 @@ function hiddenByMinimap(cards: Card[], cam: Camera, w: number, h: number) {
   });
 }
 
-export function focusCard(id: string) {
+export function focusCard(id: string, center?: { x: number; y: number }) {
   const c = lookup(id);
   if (!c) return;
   const s = get();
   const zoom = Math.max(s.camera.zoom, 0.85);
-  animateCamera({ zoom, x: s.viewport.w / 2 - c.x * zoom, y: s.viewport.h / 2 - c.y * zoom });
+  const point = center ?? { x: s.viewport.w / 2, y: s.viewport.h / 2 };
+  animateCamera({ zoom, x: point.x - c.x * zoom, y: point.y - c.y * zoom });
   select([id]);
   set({ highlight: [id] });
   setTimeout(() => set({ highlight: [] }), 1400);

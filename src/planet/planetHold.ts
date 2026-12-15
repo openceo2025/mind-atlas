@@ -8,7 +8,10 @@
  * the store lets the canvas call it from inside its pointer handlers cheaply.
  */
 
+import type { CardTarget } from "./cardBridge";
+
 export interface PlanetHoldStart {
+  target?: CardTarget;
   nodeId: string;
   pointerId: number;
   pointerType: string;
@@ -17,7 +20,7 @@ export interface PlanetHoldStart {
 }
 
 type Listener = (start: PlanetHoldStart) => void;
-type DirectListener = (nodeId: string) => void;
+type DirectListener = (nodeId: string, target?: CardTarget) => void;
 
 let enabled = false;
 let listener: Listener | null = null;
@@ -42,9 +45,9 @@ export function onPlanetHold(next: Listener | null, direct: DirectListener | nul
 }
 
 /** Dive without a hold (the Focus panel button, keyboard users). */
-export function requestPlanetEntry(nodeId: string) {
+export function requestPlanetEntry(nodeId: string, target?: CardTarget) {
   if (!enabled || !directListener) return;
-  directListener(nodeId);
+  directListener(nodeId, target);
 }
 
 export function beginPlanetHold(start: PlanetHoldStart) {

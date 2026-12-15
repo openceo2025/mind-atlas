@@ -11,7 +11,7 @@ import { atlasRoot, initialWorkAreas } from "../data/atlas";
 import { acknowledgeAgentRuns, getAgentRunInbox, getBridgeUrl, getBridgeUrlCandidates, recoverCodexRun, requestAiResponse, requestGitPush } from "../ai/bridgeClient";
 import { inspectAgentWorkspace, isAgentRuntimeAvailable, resolveAgentApproval } from "../agentRuntime/runtimeClient";
 import type { AgentApprovalRequest } from "../agentRuntime/types";
-import { cardReminderSignature, createPlanetId, type ReminderIndexEntry } from "../planet/cardBridge";
+import { cardReminderSignature, createPlanetId, type CardTarget, type ReminderIndexEntry } from "../planet/cardBridge";
 import { materializeEvidence } from "../agentRuntime/evidence";
 import { accountAtlasInjection, type AtlasInjectionAccounting } from "../agentRuntime/contextAccounting";
 import {
@@ -191,6 +191,7 @@ const DEFAULT_VOICE_PARTNER_SETTINGS: VoicePartnerSettings = {
 };
 
 interface UnreadNotification {
+  target?: CardTarget;
   nodeId: string;
   kind: NotificationPulseKind;
   title: string;
@@ -370,6 +371,7 @@ interface AtlasStore {
   acknowledgeNodeNotification: (id: string) => void;
   /** Give a node its Mind Atlas (Cards) planet id (once) and return it. */
   assignCardPlanet: (id: string) => string | null;
+  acknowledgeCardReminder: (signature: string) => void;
   /** Card reminders fired: ripple from the node that holds each card space. */
   receiveCardReminders: (entries: ReminderIndexEntry[]) => void;
   dismissNotificationSnoozePrompt: (id?: string) => void;
@@ -1248,19 +1250,34 @@ export const useAtlasStore = create<AtlasStore>((set, get) => ({
     return planetId;
   },
 
+  acknowledgeCardReminder: (signature) => {
+    set((state) => {
+      if (!state.unreadNotifications[signature]?.target) return state;
+      const unreadNotifications = { ...state.unreadNotifications };
+      delete unreadNotifications[signature];
+      persistUnreadNotifications(unreadNotifications);
+      return { unreadNotifications };
+    });
+  },
+
   receiveCardReminders: (entries) => {
     if (!entries.length) return;
     set((state) => {
-      let unreadNotifications = state.unreadNotifications;
+      const unreadNotifications = { ...state.unreadNotifications };
       const notificationPulses = [...state.notificationPulses];
       for (const entry of entries) {
         if (!entry.planetId) continue;
         const node = findNodeByCardPlanet(state.atlasRoot, entry.planetId);
         if (!node || !canCreateNotificationPulse(state.atlasRoot, node.id)) continue;
-        const title = `Reminder: ${entry.title || "Untitled card"}`;
+        const title = entry.title || node.title;
         notificationPulses.push(createNotificationPulse(node.id, "needs_review", title));
-        unreadNotifications = markUnreadNotification(unreadNotifications, node.id, "needs_review", title, cardReminderSignature(entry));
+        const signature = cardReminderSignature(entry);
+        unreadNotifications[signature] = {
+          nodeId: node.id, kind: "needs_review", title, signature, lastPulseAt: performance.now(),
+          target: { planetId: entry.planetId, spaceId: entry.spaceId, cardId: entry.cardId, signature },
+        };
       }
+      persistUnreadNotifications(unreadNotifications);
       return { notificationPulses, unreadNotifications };
     });
   },
@@ -1836,7 +1853,9 @@ export const useAtlasStore = create<AtlasStore>((set, get) => ({
     }
     for (const nodeId of deletedNodeIds) {
       delete birthMarks[nodeId];
-      delete unreadNotifications[nodeId];
+    }
+    for (const [key, unread] of Object.entries(unreadNotifications)) {
+      if (deletedNodeIds.includes(unread.nodeId)) delete unreadNotifications[key];
     }
 
     persistNotebook(nextRoot);
@@ -3655,11 +3674,11 @@ export const useAtlasStore = create<AtlasStore>((set, get) => ({
             reminderNotificationSignatureFromParts(node.id, node.reminderAt, firedAt),
           );
         }
-        for (const unread of Object.values(unreadNotifications)) {
+        for (const [key, unread] of Object.entries(unreadNotifications)) {
           if (!canCreateNotificationPulse(atlasRoot, unread.nodeId)) continue;
           if (now - unread.lastPulseAt < NOTIFICATION_REPEAT_INTERVAL_MS) continue;
           notificationPulses.push(createNotificationPulse(unread.nodeId, unread.kind, unread.title));
-          unreadNotifications[unread.nodeId] = { ...unread, lastPulseAt: now };
+          unreadNotifications[key] = { ...unread, lastPulseAt: now };
         }
         persistUnreadNotifications(unreadNotifications);
         return { atlasRoot, notificationPulses, unreadNotifications };
@@ -3703,7 +3722,12 @@ async function initializeNotebookPersistence() {
         };
       }
       const selectedNode = findNode(currentRoot, state.selectedNodeId) ?? currentRoot;
-      const unreadNotifications = restoreUnreadNotifications(currentRoot, state.unreadNotifications);
+      // The initial seed tree has no card planets. Restore their unread links only
+      // once the persisted notebook is available.
+      const unreadNotifications = restoreUnreadNotifications(currentRoot, {
+        ...loadStoredUnreadNotifications(),
+        ...state.unreadNotifications,
+      });
       persistUnreadNotifications(unreadNotifications);
       return {
         atlasRoot: currentRoot,
@@ -3893,10 +3917,14 @@ function loadStoredUnreadNotifications(): Record<string, UnreadNotification> {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     const entries = Object.values(parsed)
       .filter(isStoredUnreadNotification)
-      .filter((notification) => notification.signature?.startsWith("reminder:"))
+      .filter(({ signature, target }) => target
+        ? signature?.startsWith("card-reminder:") && signature === target.signature &&
+          typeof target.planetId === "string" && typeof target.cardId === "string" && typeof target.spaceId === "string"
+        : signature?.startsWith("reminder:"))
       .map((notification) => [
-        notification.nodeId,
+        notification.target?.signature ?? notification.nodeId,
         {
+          target: notification.target,
           nodeId: notification.nodeId,
           kind: notification.kind,
           title: notification.title,
@@ -3919,11 +3947,12 @@ function restoreUnreadNotifications(
   const sourceSignatures = new Set(sources.map((source) => source.signature));
   const next: Record<string, UnreadNotification> = {};
   for (const unread of Object.values(current)) {
-    if (!findNode(root, unread.nodeId)) continue;
+    const node = findNode(root, unread.nodeId);
+    if (!node || (unread.target && node.cardPlanetId !== unread.target.planetId)) continue;
     // Card reminders live in the card space, not in this tree, so they have no source here.
     if (unread.signature && !unread.signature.startsWith("transient:") && !unread.signature.startsWith("card-reminder:") && !sourceSignatures.has(unread.signature)) continue;
     if (unread.signature && isNotificationRead(readState, unread.nodeId, unread.signature)) continue;
-    next[unread.nodeId] = unread;
+    next[unread.target?.signature ?? unread.nodeId] = unread;
   }
   for (const source of sources) {
     if (isNotificationRead(readState, source.nodeId, source.signature)) continue;
@@ -4139,6 +4168,7 @@ function persistUnreadNotifications(unreadNotifications: Record<string, UnreadNo
         nodeId: notification.nodeId,
         kind: notification.kind,
         title: notification.title,
+        target: notification.target,
         signature: notification.signature,
       },
     ]),
