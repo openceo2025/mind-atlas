@@ -1,5 +1,6 @@
 import { chromium, expect } from "@playwright/test";
 import { mkdir, writeFile } from "node:fs/promises";
+import { isolateBrowser } from "./verify-isolation.mjs";
 
 // Durable agent SSE streams never become network-idle. Tests wait for their
 // explicit UI surfaces after DOM readiness instead of waiting for SSE to close.
@@ -16,7 +17,8 @@ async function launchBrowser() {
   let lastError;
   for (const attempt of attempts) {
     try {
-      return await attempt();
+      // Test pages never reach the owner's notebooks (verify-isolation.mjs).
+      return isolateBrowser(await attempt());
     } catch (error) {
       lastError = error;
     }

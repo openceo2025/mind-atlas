@@ -32,6 +32,7 @@ import {
 } from "./model-catalog.mjs";
 import { AtlasToolService } from "./agent-runtime/atlas-tool-service.mjs";
 import { AtlasLink, createAtlasLinkRoutes } from "./agent-runtime/atlas-link.mjs";
+import { OWNER_DATA_API, isOwnerDataRequest, isolateBrowser } from "./verify-isolation.mjs";
 import { createClaudeLoginRelay } from "./agent-runtime/claude-login-relay.mjs";
 import { ATLAS_WRITE_TOOL_NAMES } from "./agent-runtime/atlas-write-tools.mjs";
 import { EvidenceStore, planEvidenceTransport, renderEvidenceReferenceBlock } from "./agent-runtime/evidence-store.mjs";
@@ -93,6 +94,7 @@ async function main() {
     await verifyIdempotencyAndBounds(workDir);
     await verifyClaudePlanUsage();
     await verifyAtlasLatest(workDir);
+    await verifyUiTestIsolation();
     await verifySpaces(workDir);
     await verifyRecovery(workDir);
     await verifyFakeProviderRun(workDir);
@@ -1407,6 +1409,53 @@ async function verifySpaces(workDir) {
   check("two writes at once to one space are both kept", both.includes("同時1") && both.includes("同時2"), both);
 }
 
+async function verifyUiTestIsolation() {
+  section("UI tests never reach the owner's notebooks");
+  for (const url of [
+    "http://127.0.0.1:8787/api/atlas-link/copy",
+    "http://127.0.0.1:8787/api/atlas-link/latest",
+    "http://127.0.0.1:8787/api/atlas-link/ops/pending?wait=20000",
+    "http://127.0.0.1:8787/api/cloud/notebooks",
+    "http://127.0.0.1:8787/api/cloud/notebooks/rename",
+    "https://192.168.0.5:8787/api/spaces",
+    "http://127.0.0.1:5173/api/cloud",
+  ]) {
+    check(`a test page's ${new URL(url).pathname} is answered by the test, not the bridge`, isOwnerDataRequest(url) && isOwnerDataRequest(new URL(url)), url);
+  }
+  for (const url of [
+    "http://127.0.0.1:8787/health",
+    "http://127.0.0.1:8787/api/agent-runs/inbox",
+    "http://127.0.0.1:8787/api/cloudy",
+    "http://127.0.0.1:8787/api/spaceship",
+    "http://127.0.0.1:5173/src/agentRuntime/atlasLink.ts",
+    "not a url",
+  ]) {
+    check(`${url} is left to the test`, !isOwnerDataRequest(url), url);
+  }
+  check("the paths kept from tests are the atlas link, cloud saves and spaces", String(OWNER_DATA_API) === String(/^\/api\/(?:atlas-link|cloud|spaces)(?:\/|$)/));
+  // Every context and page a test browser opens is isolated before its first request.
+  const routed = [];
+  const fakeContext = () => ({ route: async (match, handler) => routed.push({ match, handler }) });
+  const fakeBrowser = {
+    newContext: async () => fakeContext(),
+    newPage: async () => {
+      const context = fakeContext();
+      return { context: () => context };
+    },
+  };
+  const browser = isolateBrowser(fakeBrowser);
+  await browser.newContext({});
+  await browser.newPage({});
+  check("a test browser's new contexts and pages are both isolated", routed.length === 2 && routed.every((one) => one.match === isOwnerDataRequest), routed.length);
+  let answer = null;
+  await routed[0].handler({ fulfill: async (reply) => { answer = reply; } });
+  check("an isolated request is answered as an unreachable bridge", answer?.status === 503 && /isolation/.test(answer?.body ?? ""), answer);
+  for (const file of ["scripts/verify-ui.mjs", "scripts/verify-board-ui.mjs", "scripts/verify-knowledge-ui.mjs"]) {
+    const source = await readFile(new URL(`../${file}`, import.meta.url), "utf8");
+    check(`${file} isolates its browser`, /import \{ isolateBrowser \} from ["']\.\/verify-isolation\.mjs["']/.test(source) && /isolateBrowser\(await/.test(source), file);
+  }
+}
+
 async function verifyAtlasLatest(workDir) {
   section("Mind Atlas link: an older notebook in a browser does not win");
   let clock = 1_000_000;
@@ -1446,12 +1495,24 @@ async function verifyAtlasLatest(workDir) {
   clock += 1000;
   const full = await link.setCopy({ title: "many", root: many, full: many, basedOn: (await link.getLatest()).acceptedAt });
   clock += 1000;
-  const keptBefore = (await readdir(join(dir, "atlas-kept"))).length;
+  const keptNamesBefore = await readdir(join(dir, "atlas-kept"));
+  const keptBefore = keptNamesBefore.length;
   const fewer = await link.setCopy({ title: "few", root: root("few"), full: root("few"), basedOn: full.updatedAt });
   check("a much smaller notebook from the newest is taken, nobody asked", Boolean(fewer.updatedAt) && (await link.getLatest())?.root?.title === "few", fewer);
   const keptAfter = await readdir(join(dir, "atlas-kept"));
   check("and what it had before is kept aside", keptAfter.length === keptBefore + 1, keptAfter);
-  const other = await link.setCopy({ title: "Other", root: { id: "other-root", title: "Other", body: "", children: [] } });
+  // Many small notebooks kept aside after it (a UI test run against this
+  // bridge, 2026-12-14): the newest 20 stay, and the fullest is never let go.
+  const fullestName = keptAfter.find((name) => !keptNamesBefore.includes(name));
+  check("the fuller notebook is the one kept aside", Boolean(fullestName) && JSON.parse(await readFile(join(keptDir, fullestName), "utf8")).title === "many", fullestName);
+  for (let n = 0; n < 25; n += 1) {
+    clock += 1000;
+    await link.setCopy({ title: `fixture ${n}`, root: root(`fixture ${n}`), full: root(`fixture ${n}`), basedOn: first.updatedAt });
+  }
+  const keptChurned = await readdir(keptDir);
+  check("after many small ones, the fullest is still kept aside", keptChurned.includes(fullestName), keptChurned);
+  check("and the rest are pruned to the newest 20", keptChurned.length === 21 && keptChurned.includes(`root-${new Date(clock).toISOString().replace(/[:.]/g, "-")}.json`), keptChurned.length);
+  const other =await link.setCopy({ title: "Other", root: { id: "other-root", title: "Other", body: "", children: [] } });
   check("another notebook is not refused here", Boolean(other.updatedAt), other);
 }
 

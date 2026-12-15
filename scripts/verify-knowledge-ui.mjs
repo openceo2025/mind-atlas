@@ -1,7 +1,8 @@
 import { chromium, expect } from '@playwright/test';
 import { mkdir, writeFile } from 'node:fs/promises';
+import { isolateBrowser } from './verify-isolation.mjs';
 const baseUrl=process.env.MIND_ATLAS_URL??'http://127.0.0.1:5173';
-const browser = await chromium.launch({ channel: 'msedge', headless: true });
+const browser = isolateBrowser(await chromium.launch({ channel: 'msedge', headless: true }));
 const dir = 'artifacts/screenshots/knowledge';
 await mkdir(dir, { recursive: true });
 const now = new Date().toISOString();

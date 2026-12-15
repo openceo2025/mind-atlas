@@ -26,7 +26,7 @@
 //   its own on purpose (OpenCEO: the notebook went back to an old state).
 
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { applyToTree, findNode, readableCopy } from "./spaces.mjs";
@@ -50,6 +50,8 @@ const CONFLICT_TELL_MS = 60_000;
 const MAX_PENDING_WAIT_MS = 25_000;
 const DEFAULT_WAIT_MS = 20_000;
 const MAX_PENDING = 200;
+/** Notebooks kept aside per notebook, besides the fullest one. */
+const KEPT_PER_NOTEBOOK = 20;
 const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 
 export class AtlasLink {
@@ -140,7 +142,10 @@ export class AtlasLink {
 
   /**
    * A browser's older notebook, kept aside before the newest replaces it
-   * there: `atlas-kept/<root id>-<time>.json`, the newest 20 per notebook.
+   * there: `atlas-kept/<root id>-<time>.json`, the newest 20 per notebook,
+   * and always the fullest one: small notebooks sent again and again (a test
+   * run against this bridge, 2026-12-14) must not push the owner's real one
+   * out.
    */
   async #keepAside(full) {
     const dir = join(this.dir, "atlas-kept");
@@ -153,8 +158,17 @@ export class AtlasLink {
     if (last && (await readFile(join(dir, last), "utf8").catch(() => "")) === text) return last;
     const name = `${id}-${new Date(this.now()).toISOString().replace(/[:.]/g, "-")}.json`;
     await writeAtomically(join(dir, name), text);
-    for (const old of names.slice(0, Math.max(0, names.length + 1 - 20))) {
-      await rm(join(dir, old), { force: true }).catch(() => {});
+    const leaving = names.slice(0, Math.max(0, names.length + 1 - KEPT_PER_NOTEBOOK));
+    if (leaving.length) {
+      let fullest = { name, size: Buffer.byteLength(text) };
+      for (const one of names) {
+        const size = (await stat(join(dir, one)).catch(() => null))?.size ?? 0;
+        if (size > fullest.size) fullest = { name: one, size };
+      }
+      for (const old of leaving) {
+        if (old === fullest.name) continue;
+        await rm(join(dir, old), { force: true }).catch(() => {});
+      }
     }
     return name;
   }

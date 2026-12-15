@@ -1,12 +1,13 @@
 import { chromium } from "playwright";
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import { isolateBrowser } from "./verify-isolation.mjs";
 
 const baseUrl = process.env.MIND_ATLAS_URL ?? "http://127.0.0.1:5173";
 const testScope = process.env.MIND_ATLAS_BOARD_TEST ?? "all";
 const screenshotDir = process.env.MIND_ATLAS_BOARD_SCREENSHOT_DIR;
 const mobileViewport = parseViewport(process.env.MIND_ATLAS_BOARD_VIEWPORT) ?? { width: 390, height: 844 };
-const browser = await chromium.launch({ headless: true });
+const browser = isolateBrowser(await chromium.launch({ headless: true }));
 
 const fixtures = {
   shogi: {
