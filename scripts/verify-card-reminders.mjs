@@ -93,6 +93,8 @@ try {
     console.log(title, id, "offset(px)", await offset());
     await page.goBack();
     await page.locator(".planet-gate-frame.is-parked").waitFor({ state: "attached" });
+    // The gate takes no new dive until the rise back to the universe ends.
+    await expect(page.locator(".planet-gate-overlay.is-active")).toHaveCount(0, { timeout: 5000 });
   }
   await expect(reminders).toHaveCount(1);
   await links.filter({ hasText: "通常通知" }).click();
