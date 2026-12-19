@@ -8,6 +8,8 @@ import {
   deleteCards,
   ensureConcept,
   fitView,
+  expandGroup,
+  focusCard,
   get,
   group,
   openPlanet,
@@ -15,6 +17,8 @@ import {
   loadSpaceIndex,
   openSharedSpace,
   openWindow,
+  openWindowAtScreen,
+  WINDOW_WIDTH,
   announceFiredReminders,
   startReminderTicker,
   redo,
@@ -40,6 +44,7 @@ import { Canvas } from './components/Canvas';
 import { CardMenu, CostConfirm, DragGhost, LegacyMoveBanner, ReadOnlyBanner, ShareUnavailable, Sidebar, Toasts, TopBar } from './components/Chrome';
 import { clearMoveParam, isMoveTarget, receiveSpaces } from './lib/legacyMove';
 import { CommandPalette } from './components/CommandPalette';
+import { clientToCanvas } from './lib/drag';
 import { panState } from './components/panState';
 
 const THEME_KEY = 'mindatlas-spatial-theme';
@@ -94,7 +99,27 @@ function useEmbeddedBoot() {
       queue = queue.then(async () => {
         try {
           const spaceId = await openPlanet(planet);
-          postToUniverse({ type: 'planet-opened', planetId: planet.planetId, spaceId });
+          const target = message.target;
+          if (target) {
+            const { cardId } = target;
+            const card = target.spaceId === spaceId && get().cards[cardId];
+            if (card && card.place === 'hidden' && card.groupId) expandGroup(card.groupId);
+            if (!card || get().cards[cardId]?.place === 'hidden') {
+              postToUniverse({ type: 'planet-failed', planetId: planet.planetId, message: '' });
+              return;
+            }
+            // The sidebar and top bar offset the canvas from the screen center.
+            set({ query: '', sidebarOpen: innerWidth > 900 && get().sidebarOpen });
+            await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+            const center = clientToCanvas(innerWidth / 2, innerHeight / 2);
+            if (card.place === 'shelf' || card.place === 'library') {
+              // Show the original without moving it out of storage.
+              openWindowAtScreen('detail', [cardId], { x: center.x - WINDOW_WIDTH.detail / 2, y: center.y - 220 });
+            } else {
+              focusCard(cardId, center);
+            }
+          }
+          postToUniverse({ type: 'planet-opened', planetId: planet.planetId, spaceId, target });
           if (get().session.authenticated && get().cloudId === undefined) void saveToCloud();
         } catch (error) {
           postToUniverse({ type: 'planet-failed', planetId: planet.planetId, message: error instanceof Error ? error.message : String(error) });

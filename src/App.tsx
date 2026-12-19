@@ -44,6 +44,8 @@ import {
   updateHostedCloudNotebook,
 } from "./hosted/serviceClient";
 import { syncAccountAiPreference } from "./hosted/aiPreference";
+import { requestPlanetEntry } from "./planet/planetHold";
+import type { CardTarget } from "./planet/cardBridge";
 import { PlanetGate } from "./planet/PlanetGate";
 import { useGalaxyJudgeRunner } from "./galaxy/galaxyJudgeRunner";
 
@@ -673,11 +675,12 @@ export default function App() {
       Object.values(unreadNotifications)
         .map((notification) => {
           const node = findNode(atlasRoot, notification.nodeId);
+          if (notification.target && !planetEntryEnabled) return null;
           return node ? { notification, node } : null;
         })
         .filter((item): item is NonNullable<typeof item> => Boolean(item))
         .slice(0, 8),
-    [atlasRoot, unreadNotifications],
+    [atlasRoot, unreadNotifications, planetEntryEnabled],
   );
   useEffect(() => {
     const loggedSignatures = new Set(
@@ -2315,8 +2318,12 @@ export default function App() {
     setMenuOpen(false);
   };
 
-  const handleFocusNotification = (id: string) => {
+  const handleFocusNotification = (id: string, target?: CardTarget) => {
     focusNode(id);
+    if (target) {
+      requestPlanetEntry(id, target);
+      return;
+    }
     acknowledgeNodeNotification(id);
     showNotificationSnoozePrompt(id);
   };
@@ -5755,6 +5762,7 @@ function UnreadNotificationLinks({
 }: {
   items: Array<{
     notification: {
+      target?: CardTarget;
       nodeId: string;
       kind: NotificationPulse["kind"];
       title: string;
@@ -5764,7 +5772,7 @@ function UnreadNotificationLinks({
   }>;
   voiceLogEntry?: VoiceLogEntry;
   voiceLogUnreadCount: number;
-  onFocus: (id: string) => void;
+  onFocus: (id: string, target?: CardTarget) => void;
   onOpenVoiceLog: () => void;
 }) {
   if (!items.length && !voiceLogEntry) return null;
@@ -5784,14 +5792,16 @@ function UnreadNotificationLinks({
       ) : null}
       {items.map(({ notification, node }) => (
         <button
-          key={notification.nodeId}
+          key={notification.target?.signature ?? notification.nodeId}
           className={`unread-notification-link is-${notification.kind}`}
           type="button"
-          onClick={() => onFocus(notification.nodeId)}
+          onClick={() => onFocus(notification.nodeId, notification.target)}
           title={`${notification.title}: ${notificationNodeTitle(node, notification.title)}`}
         >
           <Bell size={12} />
-          <span>{shortNotificationTitle(notificationNodeTitle(node, notification.title))}</span>
+          {notification.target ? (
+            <span><strong>{formatAppMessage("planet.cardReminder")}</strong>{notification.title}</span>
+          ) : <span>{shortNotificationTitle(notificationNodeTitle(node, notification.title))}</span>}
         </button>
       ))}
     </nav>

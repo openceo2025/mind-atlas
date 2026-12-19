@@ -27,6 +27,7 @@ import {
   readPlanetMessage,
   takeDueReminders,
   type CardToUniverseMessage,
+  type CardTarget,
   type PlanetAnchor,
   type UniverseToCardMessage,
 } from "./cardBridge";
@@ -109,6 +110,7 @@ export function PlanetGate({
   locale: string;
   onCardViewChange: (active: boolean) => void;
 }) {
+  const notebookReady = useAtlasStore((state) => state.notebookPersistenceStatus !== "loading");
   const [phase, setPhase] = useState<Phase>("idle");
   const [frameMounted, setFrameMounted] = useState(false);
   const [holdPoint, setHoldPoint] = useState<{ x: number; y: number; key: number } | null>(null);
@@ -295,10 +297,8 @@ export function PlanetGate({
     g.opened = false;
     setStaged(true);
     g.planet = { planetId, nodeId: node.id, nodeTitle: node.title || "" };
-    // Diving in is how you look at a card reminder's ripple.
-    if (store.unreadNotifications[node.id]?.signature?.startsWith("card-reminder:")) store.acknowledgeNodeNotification(node.id);
     ensureFrame();
-    send({ type: "open-planet", planet: g.planet, locale: settings.current.locale, theme: settings.current.theme });
+    send({ type: "open-planet", planet: g.planet, target: g.hold.target, locale: settings.current.locale, theme: settings.current.theme });
     later(LANDING_HINT_AFTER_MS + (effectsOn() ? DIVE_MS : 0), () => setLandingHint(true));
     later(LOAD_TIMEOUT_MS, () => {
       if (!gate.current.opened) fail();
@@ -404,14 +404,14 @@ export function PlanetGate({
   );
 
   const enterDirect = useCallback(
-    (nodeId: string) => {
+    (nodeId: string, target?: CardTarget) => {
       const g = gate.current;
       if (g.phase !== "idle") return;
       if (nodeId === useAtlasStore.getState().atlasRoot.id) return;
       const shell = document.querySelector<HTMLElement>(".universe-shell")?.getBoundingClientRect();
       const x = shell ? shell.left + shell.width / 2 : window.innerWidth / 2;
       const y = shell ? shell.top + shell.height / 2 : window.innerHeight / 2;
-      g.hold = { nodeId, pointerId: -1, pointerType: "button", x, y, startedAt: performance.now() };
+      g.hold = { nodeId, target, pointerId: -1, pointerType: "button", x, y, startedAt: performance.now() };
       g.x = x;
       g.y = y;
       g.committed = false;
@@ -489,6 +489,11 @@ export function PlanetGate({
       }
       if (message.type === "planet-opened") {
         if (!g.planet || message.planetId !== g.planet.planetId || !g.committed || g.opened) return;
+        const target = g.hold?.target;
+        if (target) {
+          if (message.target?.signature !== target.signature || message.target.cardId !== target.cardId || message.spaceId !== target.spaceId) return;
+          useAtlasStore.getState().acknowledgeCardReminder(target.signature);
+        }
         g.opened = true;
         if (g.phase === "white") showCard();
         return;
@@ -551,9 +556,12 @@ export function PlanetGate({
   // Card reminders: this device's index is watched here, whether or not the
   // card app is loaded, and each due reminder ripples from its planet's node.
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || !notebookReady) return;
     const tick = () => {
-      const due = takeDueReminders();
+      const root = useAtlasStore.getState().atlasRoot;
+      const due = takeDueReminders(Date.now(), (entry) =>
+        Boolean(entry.planetId && findNodeByCardPlanet(root, entry.planetId)),
+      );
       if (!due.length) return;
       useAtlasStore.getState().receiveCardReminders(due);
       if (gate.current.phase === "card") send({ type: "reminders-fired", entries: due });
@@ -568,7 +576,7 @@ export function PlanetGate({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [enabled, send]);
+  }, [enabled, notebookReady, send]);
 
   useEffect(
     () => () => {

@@ -29,8 +29,15 @@ export interface PlanetAnchor {
 
 export type CardTheme = "dark" | "light";
 
+export interface CardTarget {
+  planetId: string;
+  spaceId: string;
+  cardId: string;
+  signature: string;
+}
+
 export type UniverseToCardMessage =
-  | { type: "open-planet"; planet: PlanetAnchor; locale?: string; theme?: CardTheme }
+  | { type: "open-planet"; planet: PlanetAnchor; target?: CardTarget; locale?: string; theme?: CardTheme }
   | { type: "settings"; locale?: string; theme?: CardTheme }
   | { type: "reminders-fired"; entries: ReminderIndexEntry[] };
 
@@ -38,7 +45,7 @@ export type CardToUniverseMessage =
   /** The card app booted and can take `open-planet`. */
   | { type: "card-ready" }
   /** The requested planet's space is on screen; the whiteout may lift. */
-  | { type: "planet-opened"; planetId: string; spaceId: string }
+  | { type: "planet-opened"; planetId: string; spaceId: string; target?: CardTarget }
   | { type: "planet-failed"; planetId: string; message: string }
   /** Leave the card space and rise back to the universe. */
   | { type: "ascend"; planetId?: string }
@@ -160,12 +167,12 @@ export function removeSpaceReminders(spaceId: string) {
   writeReminderIndex(readReminderIndex().filter((entry) => entry.spaceId !== spaceId));
 }
 
-/** Claim every due, unfired reminder: mark it fired and return it. */
-export function takeDueReminders(nowMs = Date.now()): ReminderIndexEntry[] {
+/** Claim due reminders only for spaces the caller can display. */
+export function takeDueReminders(nowMs = Date.now(), accepts?: (entry: ReminderIndexEntry) => boolean): ReminderIndexEntry[] {
   const entries = readReminderIndex();
   const due: ReminderIndexEntry[] = [];
   const next = entries.map((entry) => {
-    if (entry.firedAt || entry.at > nowMs) return entry;
+    if (entry.firedAt || entry.at > nowMs || (accepts && !accepts(entry))) return entry;
     const fired = { ...entry, firedAt: nowMs };
     due.push(fired);
     return fired;

@@ -977,6 +977,23 @@ h1 {
   white-space: nowrap;
 }
 
+/* Keep stacked reminders clear of the left-hand node controls. */
+.unread-notification-links:has(.unread-notification-link strong) {
+  margin-inline-start: 76px;
+  max-height: min(42dvh, 340px);
+  overflow-y: auto;
+}
+
+.unread-notification-links:has(.unread-notification-link strong) .unread-notification-link {
+  flex-shrink: 0;
+}
+
+.unread-notification-link strong {
+  display: block;
+  margin-bottom: 3px;
+  font-size: 10px;
+}
+
 .unread-notification-link:hover {
   border-color: rgba(255, 247, 207, 0.42);
   color: #fff7cf;
